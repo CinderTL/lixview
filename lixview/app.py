@@ -8,14 +8,18 @@ listings.
 """
 
 import hashlib
+import http.server
 import json
 import mimetypes
 import os
+import re
+import secrets
 import shutil
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 import zipfile
 from pathlib import Path
@@ -26,15 +30,17 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("WebKit", "6.0")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit  # noqa: E402
+gi.require_version("Pango", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, WebKit  # noqa: E402
 
 APP_ID = "io.github.lixview.LixView"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEVELOPER = "LixTools"
 PATREON_URL = "https://patreon.com/cw/LixTools"
 WEB_DIR = Path(__file__).resolve().parent / "web"
 CONFIG_FILE = Path(GLib.get_user_config_dir()) / "lixview" / "settings.json"
 CACHE_DIR = Path(GLib.get_user_cache_dir()) / "lixview"
+RECENT_MAX = 40
 
 # extension -> viewer kind. Anything not listed is sniffed (text / media / hex).
 KINDS = {
@@ -62,6 +68,8 @@ WEB_IMAGES = {"png", "jpg", "jpeg", "jfif", "pjpeg", "gif", "webp", "svg", "bmp"
               "avif", "apng", "cur"}
 OTHER_IMAGES = {"tif", "tiff", "heic", "heif", "tga", "pnm", "ppm", "pgm", "pbm", "jxl",
                 "jp2", "j2k", "qoi", "xbm", "xpm", "icns", "dds", "exr", "hdr"}
+AUDIO = {"mp3", "ogg", "oga", "opus", "wav", "flac", "m4a", "aac", "wma", "aiff", "aif", "mka", "weba", "mid", "midi"}
+VIDEO = {"mp4", "m4v", "mkv", "webm", "mov", "avi", "ogv", "wmv", "flv", "3gp", "mpg", "mpeg", "ts", "mts", "m2ts"}
 # Office kinds that have an in-browser renderer when LibreOffice is missing.
 OFFICE_FALLBACK = {"pptx", "ppsx", "pptm", "potx"}
 
@@ -80,6 +88,37 @@ def human_size(n):
         n /= 1024
 
 
+def time_ago(t):
+    d = time.time() - t
+    if d < 60:
+        return "just now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return f"{int(d // 3600)} h ago"
+    if d < 7 * 86400:
+        return f"{int(d // 86400)} d ago"
+    return time.strftime("%b %d, %Y", time.localtime(t))
+
+
+def tilde(path):
+    home = str(Path.home())
+    s = str(path)
+    return "~" + s[len(home):] if s == home or s.startswith(home + "/") else s
+
+
+def natural_key(name):
+    # "Episode 2" sorts before "Episode 10".
+    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", name)]
+
+
+def icon_for(path: Path, is_dir=None):
+    if path.is_dir() if is_dir is None else is_dir:
+        return Gio.ThemedIcon.new("folder-symbolic")
+    ctype, _ = Gio.content_type_guess(path.name, None)
+    return Gio.content_type_get_symbolic_icon(ctype)
+
+
 def soffice_path():
     return shutil.which("soffice") or shutil.which("libreoffice")
 
@@ -92,6 +131,8 @@ def detect_kind(path: Path):
         return "image"
     if ext in OTHER_IMAGES:
         return "rawimage"
+    if ext in AUDIO or ext in VIDEO:
+        return "media"
     kind = KINDS.get(ext)
     if kind == "office" and not soffice_path():
         kind = "pptx" if ext in OFFICE_FALLBACK else "nooffice"
@@ -135,6 +176,86 @@ def save_settings(data):
         CONFIG_FILE.write_text(json.dumps(data))
     except OSError:
         pass
+
+
+class MediaServer:
+    """Streams audio and video to WebKit over loopback HTTP.
+
+    WebKit's GStreamer player only accepts http(s), file and blob URLs, so
+    media can't go through lix://. Each file gets an unguessable token, the
+    socket listens on 127.0.0.1 only, and Range requests make seeking work.
+    """
+
+    def __init__(self):
+        self.files = {}  # token -> Path
+        self.httpd = None
+
+    def url_for(self, path: Path):
+        if self.httpd is None:
+            files = self.files
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_HEAD(self):
+                    self.serve(body=False)
+
+                def do_GET(self):
+                    self.serve(body=True)
+
+                def serve(self, body):
+                    path = files.get(self.path.lstrip("/").split("?")[0])
+                    try:
+                        size = path.stat().st_size
+                    except (AttributeError, OSError):
+                        self.send_error(404)
+                        return
+                    start, end = 0, size - 1
+                    rng = self.headers.get("Range", "")
+                    if rng.startswith("bytes="):
+                        a, _, b = rng[6:].split(",")[0].partition("-")
+                        try:
+                            if a:
+                                start, end = int(a), (min(int(b), size - 1) if b else size - 1)
+                            else:
+                                start = max(size - int(b), 0)
+                        except ValueError:
+                            pass
+                        if start > end or start >= size:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.end_headers()
+                            return
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    else:
+                        self.send_response(200)
+                    self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    if not body:
+                        return
+                    try:
+                        with open(path, "rb") as f:
+                            f.seek(start)
+                            left = end - start + 1
+                            while left > 0:
+                                chunk = f.read(min(left, 1 << 20))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                left -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # the player seeks by dropping connections
+
+                def log_message(self, *args):
+                    pass
+
+            self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.httpd.daemon_threads = True
+            threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        token = next((t for t, p in self.files.items() if p == path), None) or secrets.token_urlsafe(24)
+        self.files[token] = path
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}/{token}"
 
 
 class DocumentServer:
@@ -271,17 +392,27 @@ class ViewerWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Lix View")
         self.app = app
         self.path = None
+        self.folder = None
+        self.folder_entries = []  # Paths shown in the sidebar, in row order
+        self.folder_files = []
         self.page_ready = False
         self.set_default_size(1100, 820)
 
         self.title = Adw.WindowTitle(title="Lix View")
         header = Adw.HeaderBar(title_widget=self.title)
 
+        self.sidebar_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Browse folder (F9)")
+        header.pack_start(self.sidebar_btn)
         open_btn = Gtk.Button(icon_name="document-open-symbolic", tooltip_text="Open (Ctrl+O)")
         open_btn.connect("clicked", lambda *_: self.choose_file())
         header.pack_start(open_btn)
+        self.home_btn = Gtk.Button(icon_name="go-home-symbolic", tooltip_text="Home: recent files", visible=False)
+        self.home_btn.connect("clicked", lambda *_: self.show_home())
+        header.pack_start(self.home_btn)
 
         menu = Gio.Menu()
+        menu.append("Open Folder…", "app.open-folder")
+        menu.append("Recent Files", "win.home")
         menu.append("Open With Default App", "win.external")
         menu.append("Show in Folder", "win.folder")
         menu.append("Keyboard Shortcuts", "app.shortcuts")
@@ -300,19 +431,17 @@ class ViewerWindow(Adw.ApplicationWindow):
 
         self.webview = self._make_webview()
 
-        open_big = Gtk.Button(label="Open File…", halign=Gtk.Align.CENTER)
-        open_big.add_css_class("pill")
-        open_big.add_css_class("suggested-action")
-        open_big.connect("clicked", lambda *_: self.choose_file())
-        empty = Adw.StatusPage(icon_name="folder-documents-symbolic", title="Open a document",
-                               description="PDF, EPUB, Markdown, Office, PSD, images and more.\nDrop a file anywhere in this window.",
-                               child=open_big)
-
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
-        self.stack.add_named(empty, "empty")
+        self.stack.add_named(self._make_home(), "empty")
         self.stack.add_named(self.webview, "view")
 
-        view = Adw.ToolbarView(content=self.stack)
+        self.split = Adw.OverlaySplitView(sidebar=self._make_sidebar(), content=self.stack, show_sidebar=False,
+                                          min_sidebar_width=220, max_sidebar_width=340)
+        self.split.bind_property("show-sidebar", self.sidebar_btn, "active",
+                                 GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        self.split.connect("notify::show-sidebar", self._on_sidebar_toggled)
+
+        view = Adw.ToolbarView(content=self.split)
         view.add_top_bar(header)
         self.set_content(view)
 
@@ -324,12 +453,183 @@ class ViewerWindow(Adw.ApplicationWindow):
         drop.connect("drop", self._on_drop)
         self.add_controller(drop)
 
-        for name, cb in (("external", self._open_external), ("folder", self._show_folder)):
+        for name, cb in (("external", self._open_external), ("folder", self._show_folder),
+                         ("home", lambda *_: self.show_home()),
+                         ("sidebar", lambda *_: self.split.set_show_sidebar(not self.split.get_show_sidebar())),
+                         ("next-file", lambda *_: self.step_file(1)), ("prev-file", lambda *_: self.step_file(-1))):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", cb)
             self.add_action(action)
 
         self.sync_theme()
+        self.refresh_recent()
+
+    def _make_home(self):
+        logo = Gtk.Image(icon_name=APP_ID, pixel_size=96)
+        title = Gtk.Label(label="Lix View")
+        title.add_css_class("title-1")
+        sub = Gtk.Label(label="Documents, books, slides, images, audio and video.\nDrop a file or folder anywhere in this window.",
+                        justify=Gtk.Justification.CENTER)
+        sub.add_css_class("dim-label")
+
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER, margin_top=6)
+        for label, icon, cb, primary in (("Open File…", "document-open-symbolic", self.choose_file, True),
+                                         ("Open Folder…", "folder-open-symbolic", self.choose_folder, False)):
+            b = Gtk.Button(child=Adw.ButtonContent(icon_name=icon, label=label))
+            b.add_css_class("pill")
+            if primary:
+                b.add_css_class("suggested-action")
+            b.connect("clicked", lambda _b, cb=cb: cb())
+            buttons.append(b)
+
+        heading = Gtk.Label(label="Recent", xalign=0, hexpand=True)
+        heading.add_css_class("heading")
+        clear = Gtk.Button(label="Clear History", tooltip_text="Forget all recent files")
+        clear.add_css_class("flat")
+        clear.connect("clicked", lambda *_: self.app.forget_recent(None))
+        head = Gtk.Box(margin_top=18)
+        head.append(heading)
+        head.append(clear)
+        self.recent_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.recent_list.add_css_class("boxed-list")
+        self.recent_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.recent_box.append(head)
+        self.recent_box.append(self.recent_list)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=40, margin_bottom=40,
+                      margin_start=20, margin_end=20)
+        for w in (logo, title, sub, buttons, self.recent_box):
+            box.append(w)
+        return Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=640, child=box),
+                                  hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+    def refresh_recent(self):
+        self.recent_list.remove_all()
+        items = self.app.recent()
+        for item in items:
+            p = Path(item["path"])
+            is_dir = p.is_dir()
+            row = Adw.ActionRow(title=p.name or str(p), subtitle=f"{tilde(p.parent)}  ·  {time_ago(item['time'])}",
+                                activatable=True, use_markup=False, title_lines=1, subtitle_lines=1)
+            row.add_prefix(Gtk.Image(gicon=icon_for(p, is_dir)))
+            if is_dir:
+                row.add_suffix(Gtk.Label(label="Folder", css_classes=["dim-label", "caption"]))
+            forget = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Remove from history", css_classes=["flat", "circular"])
+            forget.connect("clicked", lambda _b, p=p: self.app.forget_recent(p))
+            row.add_suffix(forget)
+            row.connect("activated", lambda _r, p=p: self.open_path(p))
+            self.recent_list.append(row)
+        self.recent_box.set_visible(bool(items))
+
+    def _make_sidebar(self):
+        self.folder_title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.folder_title.add_css_class("heading")
+        up = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Parent folder", css_classes=["flat"])
+        up.connect("clicked", lambda *_: self.folder and self.set_folder(self.folder.parent))
+        pick = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Open folder… (Ctrl+Shift+O)",
+                          css_classes=["flat"])
+        pick.connect("clicked", lambda *_: self.choose_folder())
+        top = Gtk.Box(spacing=2, margin_top=6, margin_bottom=6, margin_start=12, margin_end=6)
+        for w in (self.folder_title, up, pick):
+            top.append(w)
+
+        self.files_list = Gtk.ListBox()
+        self.files_list.add_css_class("navigation-sidebar")
+        self.files_list.connect("row-activated", self._on_file_row)
+        self.folder_empty = Gtk.Label(label="This folder is empty", margin_top=24, visible=False)
+        self.folder_empty.add_css_class("dim-label")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(top)
+        box.append(Gtk.Separator())
+        box.append(self.folder_empty)
+        box.append(Gtk.ScrolledWindow(child=self.files_list, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        return box
+
+    def _on_sidebar_toggled(self, *_):
+        if self.split.get_show_sidebar() and self.folder is None:
+            self.set_folder(self.path.parent if self.path else Path.home())
+
+    def set_folder(self, folder: Path):
+        self.folder = folder
+        self.folder_title.set_label(folder.name or str(folder))
+        self.folder_title.set_tooltip_text(tilde(folder))
+        self.files_list.remove_all()
+        try:
+            entries = [e for e in os.scandir(folder) if not e.name.startswith(".")]
+        except OSError:
+            entries = []
+        dirs, files = [], []
+        for e in entries:
+            try:
+                (dirs if e.is_dir() else files).append(e)
+            except OSError:
+                pass
+        dirs.sort(key=lambda e: natural_key(e.name))
+        files.sort(key=lambda e: natural_key(e.name))
+        self.folder_entries = []
+        for e, is_dir in [(d, True) for d in dirs] + [(f, False) for f in files][:5000]:
+            p = Path(e.path)
+            row = Gtk.Box(spacing=10)
+            row.append(Gtk.Image(gicon=icon_for(p, is_dir)))
+            row.append(Gtk.Label(label=e.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
+            self.files_list.append(Gtk.ListBoxRow(child=row, tooltip_text=e.name))
+            self.folder_entries.append(p)
+        self.folder_files = [Path(f.path) for f in files]
+        self.folder_empty.set_visible(not self.folder_entries)
+        self._select_current()
+
+    def _select_current(self):
+        try:
+            row = self.files_list.get_row_at_index(self.folder_entries.index(self.path))
+        except ValueError:
+            row = None
+        self.files_list.select_row(row)
+
+    def _on_file_row(self, listbox, row):
+        p = self.folder_entries[row.get_index()]
+        if p.is_dir():
+            self.set_folder(p)
+        else:
+            self.open_path(p)
+
+    def step_file(self, step):
+        if self.path not in self.folder_files:
+            return
+        i = self.folder_files.index(self.path) + step
+        if 0 <= i < len(self.folder_files):
+            self.open_path(self.folder_files[i])
+
+    def open_folder(self, folder: Path):
+        self.set_folder(folder)
+        self.split.set_show_sidebar(True)
+        self.app.add_recent(folder)
+
+    def choose_folder(self):
+        dialog = Gtk.FileDialog(title="Open Folder")
+        if self.folder or self.path:
+            dialog.set_initial_folder(Gio.File.new_for_path(str(self.folder or self.path.parent)))
+
+        def done(dialog, result):
+            try:
+                f = dialog.select_folder_finish(result)
+            except GLib.Error:
+                return
+            if f and f.get_path():
+                self.open_folder(Path(f.get_path()))
+
+        dialog.select_folder(self, None, done)
+
+    def show_home(self):
+        self.path = None
+        self.webview.load_uri("about:blank")  # stops audio and video
+        self.title.set_title("Lix View")
+        self.title.set_subtitle("")
+        self.set_title("Lix View")
+        self.home_btn.set_visible(False)
+        self.stack.set_visible_child_name("empty")
+        self.refresh_recent()
+        self._select_current()
 
     def _make_webview(self):
         settings = WebKit.Settings(
@@ -404,6 +704,9 @@ class ViewerWindow(Adw.ApplicationWindow):
 
     def open_path(self, path: Path):
         path = path.resolve()
+        if path.is_dir():
+            self.open_folder(path)
+            return
         if not path.is_file():
             toast_err = Adw.AlertDialog(heading="Can't open file", body=f"{path} does not exist.")
             toast_err.add_response("ok", "OK")
@@ -416,6 +719,7 @@ class ViewerWindow(Adw.ApplicationWindow):
             "id": doc_id, "kind": kind, "name": path.name,
             "ext": path.suffix.lower().lstrip("."), "size": path.stat().st_size,
             "theme": "dark" if self.app.is_dark() else "light",
+            **({"media": self.app.media.url_for(path)} if kind == "media" else {}),
         })
         self.title.set_title(path.name)
         self.title.set_subtitle(human_size(path.stat().st_size))
@@ -423,7 +727,13 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.page_ready = False
         self.webview.load_uri(f"lix://local/app/viewer.html?{query}")
         self.stack.set_visible_child_name("view")
+        self.home_btn.set_visible(True)
         self.webview.grab_focus()
+        if self.folder != path.parent:
+            self.set_folder(path.parent)
+        else:
+            self._select_current()
+        self.app.add_recent(path)
         Gtk.RecentManager.get_default().add_item(path.as_uri())
 
     def run_js(self, code):
@@ -451,6 +761,7 @@ class LixViewApp(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.server = DocumentServer()
+        self.media = MediaServer()
         self.settings = load_settings()
 
     def do_startup(self):
@@ -482,6 +793,10 @@ class LixViewApp(Adw.Application):
             return lambda *_: (w := self.get_active_window()) and w.run_js(code)
 
         action("open", lambda *_: (w := self.get_active_window()) and w.choose_file(), ["<Control>o"])
+        action("open-folder", lambda *_: (w := self.get_active_window()) and w.choose_folder(), ["<Control><Shift>o"])
+        self.set_accels_for_action("win.sidebar", ["F9"])
+        self.set_accels_for_action("win.next-file", ["<Alt>Right", "<Control>Page_Down"])
+        self.set_accels_for_action("win.prev-file", ["<Alt>Left", "<Control>Page_Up"])
         action("new-window", lambda *_: self.open_in_new_window(None), ["<Control>n"])
         action("dark", lambda *_: self.toggle_dark(), ["<Control>d"])
         action("close", lambda *_: (w := self.get_active_window()) and w.close(), ["<Control>w"])
@@ -513,7 +828,7 @@ class LixViewApp(Adw.Application):
 
     def do_open(self, files, n_files, hint):
         for f in files:
-            if f.get_path():
+            if f.get_path():  # files and folders
                 self.open_in_new_window(Path(f.get_path()))
 
     def open_in_new_window(self, path):
@@ -523,6 +838,27 @@ class LixViewApp(Adw.Application):
         if path:
             win.open_path(path)
         win.present()
+
+    def recent(self):
+        return [r for r in self.settings.get("recent", []) if os.path.exists(r.get("path", ""))]
+
+    def add_recent(self, path: Path):
+        items = [r for r in self.settings.get("recent", []) if r.get("path") != str(path)]
+        self.settings["recent"] = [{"path": str(path), "time": time.time()}] + items[:RECENT_MAX - 1]
+        save_settings(self.settings)
+        self._recent_changed()
+
+    def forget_recent(self, path):
+        """Drop one entry, or the whole history when path is None."""
+        self.settings["recent"] = [r for r in self.settings.get("recent", [])
+                                   if path is not None and r.get("path") != str(path)]
+        save_settings(self.settings)
+        self._recent_changed()
+
+    def _recent_changed(self):
+        for w in self.get_windows():
+            if isinstance(w, ViewerWindow) and w.path is None:
+                w.refresh_recent()
 
     def is_dark(self):
         return Adw.StyleManager.get_default().get_dark()
@@ -572,7 +908,9 @@ class LixViewApp(Adw.Application):
         box.insert_child_after(pill, badge)
 
     def _shortcuts(self, *_):
-        rows = [("Open file", "<Control>o"), ("New window", "<Control>n"), ("Toggle dark mode", "<Control>d"),
+        rows = [("Open file", "<Control>o"), ("Open folder", "<Control><Shift>o"), ("Browse folder sidebar", "F9"),
+                ("Previous / next file in folder", "<Alt>Left <Alt>Right"),
+                ("New window", "<Control>n"), ("Toggle dark mode", "<Control>d"),
                 ("Find in document", "<Control>f"), ("Zoom in", "<Control>plus"), ("Zoom out", "<Control>minus"),
                 ("Reset zoom", "<Control>0"), ("Previous / next page", "Left Right"), ("Fullscreen", "F11"),
                 ("Close window", "<Control>w"), ("Quit", "<Control>q")]

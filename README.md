@@ -24,7 +24,11 @@ WebKit libraries already on your system.
 | Design | PSD, AI (PDF-compatible) |
 | Images | PNG, JPEG, GIF, WebP, SVG, AVIF, BMP, ICO, TIFF, HEIC and more |
 | Text | Markdown, source code (highlighted), JSON, Jupyter notebooks, HTML, plain text |
-| Other | Fonts, audio and video, ZIP/TAR listings, hex view for anything else |
+| Audio & video | MP4, MKV, WebM, MOV, AVI, MP3, FLAC, OGG, WAV, M4A and more, with seeking |
+| Other | Fonts, ZIP/TAR listings, hex view for anything else |
+
+The home screen lists recently opened files and folders. Open a folder (or press
+F9) to browse it in a sidebar, and step through its files with Alt+Left/Right.
 
 PowerPoint and older Office formats are converted with LibreOffice for an exact
 layout when it is installed. Without it, `.pptx` falls back to an approximate
@@ -35,7 +39,7 @@ in-app renderer.
 Download the `.deb` from [Releases](https://github.com/CinderTL/lixview/releases), then:
 
 ```bash
-sudo apt install ./lixview_1.1.0_all.deb
+sudo apt install ./lixview_1.2.0_all.deb
 ```
 
 Needs Ubuntu 24.04+ or Debian 13+ (GTK 4, libadwaita, WebKitGTK 6.0). See
@@ -55,7 +59,9 @@ packaging/build-deb.sh       # writes dist/lixview_<version>_all.deb
 
 - `lixview/app.py`: GTK4/libadwaita window. It serves the viewer and the opened
   file to WebKit through a private `lix://` scheme, and handles LibreOffice
-  conversion, exotic image decoding and archive listings.
+  conversion, exotic image decoding and archive listings. Audio and video are
+  streamed over a loopback-only HTTP socket with a random per-file token,
+  because WebKit's GStreamer player can't read custom URL schemes.
 - `lixview/web/`: the viewer page with one renderer per format, plus pinned
   third-party libraries in `vendor/` (pdf.js, epub.js, docx-preview, SheetJS,
   ag-psd, marked, DOMPurify, highlight.js, pptx-preview).

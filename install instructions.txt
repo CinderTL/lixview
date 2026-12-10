@@ -13,7 +13,7 @@ Install
 
 2. Run:
 
-       sudo apt install ./lixview_1.1.0_all.deb
+       sudo apt install ./lixview_1.2.0_all.deb
 
    Keep the "./" in front of the file name. It tells apt to use the local
    file, and apt then downloads any missing dependencies automatically.
@@ -35,9 +35,10 @@ an approximate layout and the other formats show an install hint.
 
        sudo apt install libreoffice-impress-nogui libreoffice-writer-nogui
 
-For more video and audio formats (MP4/H.264, AAC, and so on):
+Video and audio codecs (MP4/H.264, AAC, and so on) are installed
+automatically with the app. If a file still won't play, run:
 
-       sudo apt install gstreamer1.0-libav
+       sudo apt install gstreamer1.0-libav gstreamer1.0-plugins-bad
 
 
 Make Lix View the default for a file type
@@ -49,6 +50,9 @@ pick Lix View and tick "Always use for this file type".
 Shortcuts
 ---------
 Ctrl+O        Open file
+Ctrl+Shift+O  Open folder
+F9            Show / hide the folder sidebar
+Alt+Left/Right  Previous / next file in the folder
 Ctrl+D        Toggle dark / light mode (dark is the default)
 Ctrl+F        Find in document
 Ctrl + / -    Zoom in / out (Ctrl+0 resets)
@@ -60,6 +64,12 @@ Ctrl+W        Close window
 Update
 ------
 Install the newer .deb the same way. It replaces the old version.
+
+
+Recent files
+------------
+The home screen (house button) lists recently opened files and folders.
+Remove one with its x button, or press "Clear History" to forget all.
 
 
 Uninstall

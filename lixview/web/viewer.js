@@ -837,16 +837,20 @@ async function renderFont() {
   view.replaceChildren(box);
 }
 
-const AUDIO = new Set(["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a", "aac", "wma", "aiff", "aif"]);
+const AUDIO = new Set(["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a", "aac", "wma", "aiff", "aif", "mka", "weba", "mid", "midi"]);
 async function renderMedia() {
-  const m = document.createElement(AUDIO.has(doc.ext) ? "audio" : "video");
+  const audio = AUDIO.has(doc.ext);
+  const m = document.createElement(audio ? "audio" : "video");
   m.controls = true;
-  m.src = DOC_URL;
-  const box = el("div", "media");
+  m.preload = "metadata";
+  // GStreamer can't read lix:// URLs; the app streams media over loopback HTTP instead.
+  m.src = q.get("media") || DOC_URL;
+  const box = el("div", audio ? "media audio-card" : "media");
+  if (audio) box.append(el("div", "audio-art", "♪"), el("div", "audio-name", esc(doc.name)));
   box.append(m);
   setLoading(false);
   view.replaceChildren(box);
-  m.addEventListener("error", () => showMessage("Can't play this file", "WebKit uses GStreamer for media. Installing <code>gstreamer1.0-libav</code> adds most common codecs."));
+  m.addEventListener("error", () => showMessage("Can't play this file", "This format or codec isn't supported by GStreamer on this system. Installing <code>gstreamer1.0-libav</code> and <code>gstreamer1.0-plugins-bad</code> adds most common codecs."));
 }
 
 async function renderArchive() {
