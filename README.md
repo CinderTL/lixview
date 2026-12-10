@@ -45,12 +45,50 @@ in-app renderer.
 Download the `.deb` from [Releases](https://github.com/CinderTL/lixview/releases), then:
 
 ```bash
+sudo apt update && sudo apt upgrade
 sudo apt install ./lixview_1.3.0_all.deb
 ```
 
-Needs Ubuntu 24.04+ or Debian 13+ (GTK 4, libadwaita, WebKitGTK 6.0). See
-[install instructions.txt](install%20instructions.txt) for optional extras and
-shortcuts.
+Run the upgrade first. `apt install` fetches missing dependencies, but it does
+not update ones you already have, and older GStreamer and WebKitGTK builds have
+known security holes. Needs Ubuntu 24.04+ or Debian 13+. See
+[install instructions.txt](install%20instructions.txt) for shortcuts and extras.
+
+## Dependencies
+
+"Minimum" is what Lix View needs to run. "Recommended" is the latest security
+build on Ubuntu 26.04 as of December 2026. On other distributions, use your
+distribution's latest security update, no older than the upstream version
+listed.
+
+| Package | Role | Minimum | Recommended (Ubuntu 26.04) | Upstream security floor |
+|---|---|---|---|---|
+| `python3` | runs the app | 3.10 | 3.14.3-0ubuntu2 | |
+| `python3-gi` | GTK bindings | 3.42 | 3.56.2-1 | |
+| `gir1.2-gtk-4.0` | window toolkit | 4.12 | 4.22.4+ds-0ubuntu0.2 | |
+| `gir1.2-adw-1` | GNOME widgets | 1.5 (1.8 for the shortcuts window) | 1.9.1-0ubuntu0.2 | |
+| `gir1.2-webkit-6.0` | renders documents | 2.44 | 2.52.6-0ubuntu0.26.04.2 | 2.52.6 ([WSA-2026-0005](https://webkitgtk.org/security/WSA-2026-0005.html)) |
+| `gstreamer1.0-plugins-base` | media playback | 1.22 | 1.28.2-1ubuntu0.5 | |
+| `gstreamer1.0-plugins-good` | MKV, MP4, WebM, MP3, FLAC | 1.22 | 1.28.2-2ubuntu0.7 | 1.28.5 ([SA-2026-0065](https://gstreamer.freedesktop.org/security/sa-2026-0065.html)) |
+| `gstreamer1.0-plugins-bad` | HEVC, AV1, more containers | 1.22 | 1.28.2-1ubuntu1.3 | |
+| `gstreamer1.0-libav` | H.264, AAC, AC-3/E-AC-3 and other codecs | 1.22 | 1.28.2-1 | |
+| `gstreamer1.0-gl` | video output | 1.22 | 1.28.2-1ubuntu0.5 | |
+| `libreoffice-impress-nogui` (optional) | exact PowerPoint, .doc, .odt, .rtf | 7.x | 26.2.7.3-0ubuntu0.26.04.1 | |
+| `libreoffice-writer-nogui` (optional) | same | 7.x | 26.2.7.3-0ubuntu0.26.04.1 | |
+
+The first five are required and installed with the `.deb`. The GStreamer
+packages are recommended (apt installs them by default unless you turned
+recommends off). LibreOffice is optional:
+
+```bash
+sudo apt install libreoffice-impress-nogui libreoffice-writer-nogui
+```
+
+To see what you have:
+
+```bash
+apt-cache policy gir1.2-webkit-6.0 gstreamer1.0-plugins-good gstreamer1.0-libav
+```
 
 ## Build from source
 

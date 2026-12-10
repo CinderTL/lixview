@@ -11,20 +11,58 @@ Install
 -------
 1. Open a terminal in the folder that holds the .deb file.
 
-2. Run:
+2. Update your system first. apt installs missing dependencies, but it does
+   not update ones you already have, and older GStreamer and WebKitGTK
+   builds have known security holes:
+
+       sudo apt update && sudo apt upgrade
+
+3. Install Lix View:
 
        sudo apt install ./lixview_1.3.0_all.deb
 
    Keep the "./" in front of the file name. It tells apt to use the local
    file, and apt then downloads any missing dependencies automatically.
 
-3. Open "Lix View" from your app menu, or run:
+4. Open "Lix View" from your app menu, or run:
 
        lixview
 
-   To open a file directly:
+   To open a file or a folder directly:
 
        lixview ~/Documents/book.epub
+       lixview ~/Videos
+
+
+Dependencies
+------------
+Minimum = what Lix View needs to run. Recommended = latest security build
+on Ubuntu 26.04 (December 2026). On other distributions, use your
+distribution's latest security update, no older than the "upstream" version.
+
+Required (installed with the .deb):
+  python3                     min 3.10   recommended 3.14.3-0ubuntu2
+  python3-gi                  min 3.42   recommended 3.56.2-1
+  gir1.2-gtk-4.0              min 4.12   recommended 4.22.4+ds-0ubuntu0.2
+  gir1.2-adw-1                min 1.5    recommended 1.9.1-0ubuntu0.2
+  gir1.2-webkit-6.0           min 2.44   recommended 2.52.6-0ubuntu0.26.04.2
+                                         (upstream 2.52.6 or newer)
+
+Media playback (installed by default as recommends):
+  gstreamer1.0-plugins-base   min 1.22   recommended 1.28.2-1ubuntu0.5
+  gstreamer1.0-plugins-good   min 1.22   recommended 1.28.2-2ubuntu0.7
+                                         (upstream 1.28.5 or newer)
+  gstreamer1.0-plugins-bad    min 1.22   recommended 1.28.2-1ubuntu1.3
+  gstreamer1.0-libav          min 1.22   recommended 1.28.2-1
+  gstreamer1.0-gl             min 1.22   recommended 1.28.2-1ubuntu0.5
+
+Optional (exact Office layouts):
+  libreoffice-impress-nogui   min 7.x    recommended 26.2.7.3-0ubuntu0.26.04.1
+  libreoffice-writer-nogui    min 7.x    recommended 26.2.7.3-0ubuntu0.26.04.1
+
+To see what you have installed:
+
+       apt-cache policy gir1.2-webkit-6.0 gstreamer1.0-plugins-good
 
 
 Optional extras
