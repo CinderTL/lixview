@@ -1,0 +1,77 @@
+LIX VIEW - INSTALL INSTRUCTIONS
+===============================
+
+Requirements
+------------
+Ubuntu 24.04 or newer, or Debian 13 or newer (any distro with GTK 4,
+libadwaita and WebKitGTK 6.0). apt installs everything else for you.
+
+
+Install
+-------
+1. Open a terminal in the folder that holds the .deb file.
+
+2. Run:
+
+       sudo apt install ./lixview_1.1.0_all.deb
+
+   Keep the "./" in front of the file name. It tells apt to use the local
+   file, and apt then downloads any missing dependencies automatically.
+
+3. Open "Lix View" from your app menu, or run:
+
+       lixview
+
+   To open a file directly:
+
+       lixview ~/Documents/book.epub
+
+
+Optional extras
+---------------
+PowerPoint, .doc, .odt, .rtf and other old Office files look exactly right
+only when LibreOffice is installed. Without it, .pptx files still open with
+an approximate layout and the other formats show an install hint.
+
+       sudo apt install libreoffice-impress-nogui libreoffice-writer-nogui
+
+For more video and audio formats (MP4/H.264, AAC, and so on):
+
+       sudo apt install gstreamer1.0-libav
+
+
+Make Lix View the default for a file type
+-----------------------------------------
+Right-click a file in your file manager, choose "Open With",
+pick Lix View and tick "Always use for this file type".
+
+
+Shortcuts
+---------
+Ctrl+O        Open file
+Ctrl+D        Toggle dark / light mode (dark is the default)
+Ctrl+F        Find in document
+Ctrl + / -    Zoom in / out (Ctrl+0 resets)
+Left / Right  Previous / next page in books
+F11           Fullscreen
+Ctrl+W        Close window
+
+
+Update
+------
+Install the newer .deb the same way. It replaces the old version.
+
+
+Uninstall
+---------
+       sudo apt remove lixview
+
+To also remove saved settings and the conversion cache:
+
+       rm -rf ~/.config/lixview ~/.cache/lixview
+
+
+Support
+-------
+If Lix View is useful to you, support development on Patreon:
+https://patreon.com/cw/LixTools

@@ -1,0 +1,20 @@
+{
+  "name": "lixview-vendor",
+  "private": true,
+  "description": "Pinned browser libraries copied into lixview/web/vendor by vendor.sh",
+  "dependencies": {
+    "@highlightjs/cdn-assets": "11.12.0",
+    "ag-psd": "34.2.3",
+    "docx-preview": "0.4.1",
+    "dompurify": "3.5.0",
+    "epubjs": "0.3.93",
+    "jszip": "3.10.2",
+    "marked": "18.3.0",
+    "pdfjs-dist": "6.5.438",
+    "pptx-preview": "1.0.7",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

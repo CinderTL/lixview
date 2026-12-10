@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Documents are untrusted: no inline scripts, no plugins, nothing off-box. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; frame-src 'self' blob: about:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Lix View</title>
+<link rel="stylesheet" href="viewer.css">
+<script type="module" src="viewer.js"></script>
+</head>
+<body>
+<main id="view" tabindex="-1">
+  <div id="loading" class="loading"><div class="spinner"></div><p id="loading-text">Opening…</p></div>
+</main>
+
+<nav id="dock" class="dock" hidden>
+  <button id="toc-btn" class="icon" title="Contents" hidden>
+    <svg viewBox="0 0 16 16"><path d="M2 3h12M2 8h12M2 13h8"/></svg>
+  </button>
+  <button id="prev-btn" class="icon" title="Previous page">
+    <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg>
+  </button>
+  <span id="pager" class="pager"><input id="page-input" inputmode="numeric" aria-label="Page"><span id="page-total"></span></span>
+  <button id="next-btn" class="icon" title="Next page">
+    <svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg>
+  </button>
+  <span id="page-sep" class="sep"></span>
+  <button id="zoom-out" class="icon" title="Zoom out (Ctrl −)">
+    <svg viewBox="0 0 16 16"><path d="M3 8h10"/></svg>
+  </button>
+  <button id="zoom-label" class="label" title="Fit to width (Ctrl 0)">100%</button>
+  <button id="zoom-in" class="icon" title="Zoom in (Ctrl +)">
+    <svg viewBox="0 0 16 16"><path d="M3 8h10M8 3v10"/></svg>
+  </button>
+  <span id="invert-sep" class="sep"></span>
+  <button id="invert-btn" class="icon" title="Dark pages">
+    <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11A5.5 5.5 0 0 0 8 2.5z" class="fill"/></svg>
+  </button>
+</nav>
+
+<aside id="toc" class="toc" hidden>
+  <header>Contents</header>
+  <ol id="toc-list"></ol>
+</aside>
+
+<div id="findbar" class="findbar" hidden>
+  <input id="find-input" placeholder="Find in document" aria-label="Find">
+  <button id="find-prev" class="icon" title="Previous match (Shift+Enter)"><svg viewBox="0 0 16 16"><path d="m3 10 5-5 5 5"/></svg></button>
+  <button id="find-next" class="icon" title="Next match (Enter)"><svg viewBox="0 0 16 16"><path d="m3 6 5 5 5-5"/></svg></button>
+  <button id="find-close" class="icon" title="Close (Esc)"><svg viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+</div>
+
+<div id="chip" class="chip" hidden></div>
+</body>
+</html>
