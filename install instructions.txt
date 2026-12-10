@@ -13,7 +13,7 @@ Install
 
 2. Run:
 
-       sudo apt install ./lixview_1.2.0_all.deb
+       sudo apt install ./lixview_1.3.0_all.deb
 
    Keep the "./" in front of the file name. It tells apt to use the local
    file, and apt then downloads any missing dependencies automatically.
@@ -64,6 +64,14 @@ Ctrl+W        Close window
 Update
 ------
 Install the newer .deb the same way. It replaces the old version.
+
+
+Video, audio and images
+-----------------------
+Space play/pause, Left/Right seek 5 s, Up/Down volume, C subtitles,
+P picture-in-picture, F fullscreen, [ and ] speed, PgUp/PgDn previous/next
+file. Videos resume where you stopped. Images: Left/Right browse the folder,
+Space starts a slideshow. Press Ctrl+? in the app for every shortcut.
 
 
 Recent files

@@ -24,8 +24,14 @@ WebKit libraries already on your system.
 | Design | PSD, AI (PDF-compatible) |
 | Images | PNG, JPEG, GIF, WebP, SVG, AVIF, BMP, ICO, TIFF, HEIC and more |
 | Text | Markdown, source code (highlighted), JSON, Jupyter notebooks, HTML, plain text |
-| Audio & video | MP4, MKV, WebM, MOV, AVI, MP3, FLAC, OGG, WAV, M4A and more, with seeking |
+| Audio & video | MP4, MKV (incl. HEVC 10-bit), WebM, MOV, AVI, MP3, FLAC, OGG, WAV, M4A and more |
 | Other | Fonts, ZIP/TAR listings, hex view for anything else |
+
+The media player has its own controls: subtitles (embedded MKV tracks and
+.srt/.vtt/.ass files next to the video), audio track choice, speed 0.25×–3×,
+repeat, picture-in-picture (kept on top on KDE Plasma), fullscreen, resume where
+you left off, and auto-play of the next file in the folder. Images open as a
+gallery of their folder with a slideshow (Space) and fullscreen (F).
 
 The home screen lists recently opened files and folders. Open a folder (or press
 F9) to browse it in a sidebar, and step through its files with Alt+Left/Right.
@@ -39,7 +45,7 @@ in-app renderer.
 Download the `.deb` from [Releases](https://github.com/CinderTL/lixview/releases), then:
 
 ```bash
-sudo apt install ./lixview_1.2.0_all.deb
+sudo apt install ./lixview_1.3.0_all.deb
 ```
 
 Needs Ubuntu 24.04+ or Debian 13+ (GTK 4, libadwaita, WebKitGTK 6.0). See
@@ -62,6 +68,9 @@ packaging/build-deb.sh       # writes dist/lixview_<version>_all.deb
   conversion, exotic image decoding and archive listings. Audio and video are
   streamed over a loopback-only HTTP socket with a random per-file token,
   because WebKit's GStreamer player can't read custom URL schemes.
+- `lixview/media.py`: a small Matroska reader. Embedded subtitles stall WebKit's
+  player, so the media server hides those tracks from it and the viewer gets
+  them as WebVTT instead.
 - `lixview/web/`: the viewer page with one renderer per format, plus pinned
   third-party libraries in `vendor/` (pdf.js, epub.js, docx-preview, SheetJS,
   ag-psd, marked, DOMPurify, highlight.js, pptx-preview).

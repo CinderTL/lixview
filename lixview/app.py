@@ -33,8 +33,15 @@ gi.require_version("WebKit", "6.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, WebKit  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import media  # noqa: E402
+
+# WebKit's GL video sink can't upload 10-bit frames (HEVC Main 10, common in MKVs) on
+# some drivers and stops playback; the software sink handles every format.
+os.environ.setdefault("WEBKIT_GST_DISABLE_GL_SINK", "1")
+
 APP_ID = "io.github.lixview.LixView"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DEVELOPER = "LixTools"
 PATREON_URL = "https://patreon.com/cw/LixTools"
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -187,7 +194,7 @@ class MediaServer:
     """
 
     def __init__(self):
-        self.files = {}  # token -> Path
+        self.files = {}  # token -> (Path, header patches)
         self.httpd = None
 
     def url_for(self, path: Path):
@@ -202,7 +209,7 @@ class MediaServer:
                     self.serve(body=True)
 
                 def serve(self, body):
-                    path = files.get(self.path.lstrip("/").split("?")[0])
+                    path, patches = files.get(self.path.lstrip("/").split("?")[0], (None, []))
                     try:
                         size = path.stat().st_size
                     except (AttributeError, OSError):
@@ -237,12 +244,13 @@ class MediaServer:
                     try:
                         with open(path, "rb") as f:
                             f.seek(start)
-                            left = end - start + 1
+                            pos, left = start, end - start + 1
                             while left > 0:
                                 chunk = f.read(min(left, 1 << 20))
                                 if not chunk:
                                     break
-                                self.wfile.write(chunk)
+                                self.wfile.write(media.apply_patches(chunk, pos, patches) if patches else chunk)
+                                pos += len(chunk)
                                 left -= len(chunk)
                     except (BrokenPipeError, ConnectionResetError):
                         pass  # the player seeks by dropping connections
@@ -253,8 +261,9 @@ class MediaServer:
             self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             self.httpd.daemon_threads = True
             threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        token = next((t for t, p in self.files.items() if p == path), None) or secrets.token_urlsafe(24)
-        self.files[token] = path
+        token = next((t for t, (p, _) in self.files.items() if p == path), None) or secrets.token_urlsafe(24)
+        # Embedded subtitles stall WebKit's player; hide them and serve them as WebVTT instead.
+        self.files[token] = (path, media.mask_patches(path))
         return f"http://127.0.0.1:{self.httpd.server_address[1]}/{token}"
 
 
@@ -268,6 +277,9 @@ class DocumentServer:
     lix://local/list/<id>         archive listing as JSON
     lix://local/head/<id>?n=N     the first N bytes (hex view, huge text files)
     lix://local/rel/<id>/<path>   an image next to the document (Markdown)
+    lix://local/siblings/<id>     the images in the document's folder (gallery)
+    lix://local/subs/<id>         subtitle tracks of a video, as JSON
+    lix://local/sub/<id>/<key>    one subtitle track as WebVTT
     """
 
     def __init__(self):
@@ -309,12 +321,34 @@ class DocumentServer:
                 self._convert_pdf(request, path)
             elif route == "png":
                 self._in_thread(request, lambda: (self._to_png(path), "image/png"))
+            elif route == "siblings":
+                self._finish_bytes(request, json.dumps(self._siblings(path)).encode(), "application/json")
+            elif route == "subs":
+                self._in_thread(request, lambda: (json.dumps(media.subtitle_list(path)).encode(), "application/json"))
+            elif route == "sub":
+                self._in_thread(request, lambda: (media.subtitle_vtt(path, sub).encode(), "text/vtt"))
             elif route == "list":
                 self._in_thread(request, lambda: (json.dumps(list_archive(path)).encode(), "application/json"))
             else:
                 raise FileNotFoundError(route)
         except Exception as exc:  # report every failure to the page
             self._fail(request, exc)
+
+    def _siblings(self, path):
+        items = []
+        try:
+            names = sorted((e.name for e in os.scandir(path.parent) if e.is_file() and not e.name.startswith(".")),
+                           key=natural_key)
+        except OSError:
+            names = [path.name]
+        for name in names:
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            if ext in WEB_IMAGES or ext in OTHER_IMAGES:
+                p = path.parent / name
+                items.append({"id": self.add(p), "name": name, "kind": "image" if ext in WEB_IMAGES else "rawimage",
+                              "size": p.stat().st_size})
+        index = next((i for i, it in enumerate(items) if it["name"] == path.name), 0)
+        return {"items": items, "index": index}
 
     def _finish_file(self, request, path, mime):
         stream = Gio.File.new_for_path(str(path)).read(None)
@@ -395,6 +429,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.folder = None
         self.folder_entries = []  # Paths shown in the sidebar, in row order
         self.folder_files = []
+        self.pip = None
         self.page_ready = False
         self.set_default_size(1100, 820)
 
@@ -429,7 +464,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         support.add_css_class("patreon")
         header.pack_end(support)
 
-        self.webview = self._make_webview()
+        self.webview = self._make_webview(self._on_message)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         self.stack.add_named(self._make_home(), "empty")
@@ -593,12 +628,15 @@ class ViewerWindow(Adw.ApplicationWindow):
         else:
             self.open_path(p)
 
-    def step_file(self, step):
-        if self.path not in self.folder_files:
+    def step_file(self, step, kind=None):
+        files = self.folder_files
+        if kind == "media":  # playlist: skip everything that isn't audio or video
+            files = [p for p in files if p == self.path or p.suffix.lower().lstrip(".") in AUDIO | VIDEO]
+        if self.path not in files:
             return
-        i = self.folder_files.index(self.path) + step
-        if 0 <= i < len(self.folder_files):
-            self.open_path(self.folder_files[i])
+        i = files.index(self.path) + step
+        if 0 <= i < len(files):
+            self.open_path(files[i])
 
     def open_folder(self, folder: Path):
         self.set_folder(folder)
@@ -631,7 +669,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.refresh_recent()
         self._select_current()
 
-    def _make_webview(self):
+    def _make_webview(self, on_message):
         settings = WebKit.Settings(
             enable_developer_extras=bool(os.environ.get("LIXVIEW_DEBUG")),
             enable_back_forward_navigation_gestures=False,
@@ -644,11 +682,42 @@ class ViewerWindow(Adw.ApplicationWindow):
             hardware_acceleration_policy=(WebKit.HardwareAccelerationPolicy.NEVER if os.environ.get("LIXVIEW_GPU") == "0"
                                           else WebKit.HardwareAccelerationPolicy.ALWAYS),
         )
-        webview = WebKit.WebView(settings=settings, vexpand=True, hexpand=True)
+        # Opening a video is the user's request to play it.
+        policies = WebKit.WebsitePolicies(autoplay=WebKit.AutoplayPolicy.ALLOW)
+        webview = WebKit.WebView(settings=settings, website_policies=policies, vexpand=True, hexpand=True)
         webview.connect("decide-policy", self._on_policy)
         webview.connect("load-changed", self._on_load_changed)
         webview.connect("context-menu", self._on_context_menu)
+        # The page talks back through window.webkit.messageHandlers.lix (gallery, playlist, PiP).
+        ucm = webview.get_user_content_manager()
+        ucm.register_script_message_handler("lix", None)
+        ucm.connect("script-message-received::lix", lambda _m, value: on_message(_parse_message(value)))
         return webview
+
+    def _on_message(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "current":  # the gallery moved to another image
+            path = self.app.server.docs.get(str(msg.get("id")))
+            if path:
+                self._show_title(path)
+                self.path = path
+                self._select_current()
+        elif cmd == "step":
+            self.step_file(1 if msg.get("dir", 1) > 0 else -1, msg.get("kind"))
+        elif cmd == "pip" and self.path:
+            self.open_pip(float(msg.get("t") or 0))
+        elif cmd == "pip-return" and self.pip:
+            self.pip.close()
+
+    def open_pip(self, t):
+        if self.pip:
+            self.pip.close()
+        self.pip = PipWindow(self, self.path, t)
+        self.pip.present()
+
+    def pip_closed(self, t):
+        self.pip = None
+        self.run_js(f"window.lix && lix.pipClosed && lix.pipClosed({t:.3f})")
 
     # Keep the page inside lix:// and blob:; hand real links to the desktop.
     def _on_policy(self, webview, decision, decision_type):
@@ -713,19 +782,9 @@ class ViewerWindow(Adw.ApplicationWindow):
             toast_err.present(self)
             return
         self.path = path
-        kind = detect_kind(path)
-        doc_id = self.app.server.add(path)
-        query = urllib.parse.urlencode({
-            "id": doc_id, "kind": kind, "name": path.name,
-            "ext": path.suffix.lower().lstrip("."), "size": path.stat().st_size,
-            "theme": "dark" if self.app.is_dark() else "light",
-            **({"media": self.app.media.url_for(path)} if kind == "media" else {}),
-        })
-        self.title.set_title(path.name)
-        self.title.set_subtitle(human_size(path.stat().st_size))
-        self.set_title(f"{path.name} — Lix View")
+        self._show_title(path)
         self.page_ready = False
-        self.webview.load_uri(f"lix://local/app/viewer.html?{query}")
+        self.webview.load_uri(self.view_uri(path))
         self.stack.set_visible_child_name("view")
         self.home_btn.set_visible(True)
         self.webview.grab_focus()
@@ -735,6 +794,22 @@ class ViewerWindow(Adw.ApplicationWindow):
             self._select_current()
         self.app.add_recent(path)
         Gtk.RecentManager.get_default().add_item(path.as_uri())
+
+    def view_uri(self, path, extra=None):
+        kind = detect_kind(path)
+        query = urllib.parse.urlencode({
+            "id": self.app.server.add(path), "kind": kind, "name": path.name,
+            "ext": path.suffix.lower().lstrip("."), "size": path.stat().st_size,
+            "theme": "dark" if self.app.is_dark() else "light",
+            **({"media": self.app.media.url_for(path)} if kind == "media" else {}),
+            **(extra or {}),
+        })
+        return f"lix://local/app/viewer.html?{query}"
+
+    def _show_title(self, path):
+        self.title.set_title(path.name)
+        self.title.set_subtitle(human_size(path.stat().st_size))
+        self.set_title(f"{path.name} — Lix View")
 
     def run_js(self, code):
         if self.path:
@@ -755,6 +830,86 @@ class ViewerWindow(Adw.ApplicationWindow):
     def _show_folder(self, *_):
         if self.path:
             Gtk.FileLauncher.new(Gio.File.new_for_path(str(self.path))).open_containing_folder(self, None, None, None)
+
+
+def _parse_message(value):
+    try:
+        msg = json.loads(value.to_string())
+    except (TypeError, ValueError):
+        return {}
+    return msg if isinstance(msg, dict) else {}
+
+
+def keep_above(title):
+    """Ask KWin to keep a window on top. Wayland has no app-side API for this; KDE has scripting."""
+    if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        return
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        script = CACHE_DIR / "keep-above.js"
+        script.write_text("for (const w of (workspace.windowList ? workspace.windowList() : workspace.clientList()))"
+                          f" if (w.caption.startsWith({json.dumps(title)})) w.keepAbove = true;")
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+        def call(path, iface, method, args=None, reply=None):
+            return bus.call_sync("org.kde.KWin", path, iface, method, args, reply, Gio.DBusCallFlags.NONE, 1000, None)
+
+        name = "lixview-keep-above"
+        call("/Scripting", "org.kde.kwin.Scripting", "unloadScript", GLib.Variant("(s)", (name,)))
+        sid = call("/Scripting", "org.kde.kwin.Scripting", "loadScript", GLib.Variant("(ss)", (str(script), name)),
+                   GLib.VariantType("(i)"))[0]
+        for path in (f"/Scripting/Script{sid}", f"/{sid}"):  # KWin 6, KWin 5
+            try:
+                call(path, "org.kde.kwin.Script", "run")
+                break
+            except GLib.Error:
+                pass
+    except (GLib.Error, OSError):
+        pass  # not fatal: the window just isn't pinned
+
+
+class PipWindow(Adw.Window):
+    """A small window that keeps playing the video while you do something else."""
+
+    TITLE = "Picture in Picture — Lix View"
+
+    def __init__(self, owner, path, t):
+        super().__init__(application=owner.app, title=self.TITLE, default_width=520, default_height=330)
+        self.owner, self.t = owner, t
+        self.webview = owner._make_webview(self._on_message)
+        black = Gdk.RGBA()
+        black.parse("#000000")
+        self.webview.set_background_color(black)
+        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back to the main window")
+        back.connect("clicked", lambda *_: self.close())
+        header = Adw.HeaderBar(show_title=False)
+        header.pack_start(back)
+        view = Adw.ToolbarView(content=self.webview, top_bar_style=Adw.ToolbarStyle.FLAT)
+        view.add_top_bar(header)
+        self.set_content(view)
+        self.webview.load_uri(owner.view_uri(path, {"pip": 1, "t": f"{t:.3f}"}))
+        self.connect("close-request", self._on_close)
+        GLib.timeout_add(400, lambda: keep_above(self.TITLE) and False)
+
+    def _on_message(self, msg):
+        if msg.get("cmd") == "pip-time":
+            self.t = float(msg.get("t") or 0)
+        elif msg.get("cmd") == "pip-return":
+            self.close()
+
+    def _on_close(self, *_):
+        self.owner.pip_closed(self.t)
+        self.webview.terminate_web_process()
+        return False
+
+
+MEDIA_KEYS = [("Play / pause", "space"), ("Back / forward 5 s", "Left Right"), ("Back / forward 30 s", "<Shift>Left <Shift>Right"),
+              ("Back / forward 10 s", "j l"), ("Volume", "Up Down"), ("Mute", "m"), ("Subtitles", "c"),
+              ("Picture in picture", "p"), ("Fullscreen", "f"), ("Slower / faster", "bracketleft bracketright"),
+              ("Jump to 10%…90%", "1 9"), ("Previous / next file", "Page_Up Page_Down"),
+              ("Frame step (paused)", "comma period")]
+IMAGE_KEYS = [("Previous / next image", "Left Right"), ("Slideshow", "space"), ("Fullscreen", "f"),
+              ("First / last image", "Home End"), ("Slideshow slower / faster", "minus plus")]
 
 
 class LixViewApp(Adw.Application):
@@ -781,7 +936,8 @@ class LixViewApp(Adw.Application):
         style = Adw.StyleManager.get_default()
         scheme = {"dark": Adw.ColorScheme.FORCE_DARK, "light": Adw.ColorScheme.FORCE_LIGHT}
         style.set_color_scheme(scheme.get(self.settings.get("theme", "dark"), Adw.ColorScheme.DEFAULT))
-        style.connect("notify::dark", lambda *_: [w.sync_theme() for w in self.get_windows()])
+        style.connect("notify::dark", lambda *_: [w.sync_theme() for w in self.get_windows()
+                                                  if isinstance(w, ViewerWindow)])
 
         def action(name, cb, accels):
             a = Gio.SimpleAction.new(name, None)
@@ -790,10 +946,10 @@ class LixViewApp(Adw.Application):
             self.set_accels_for_action(f"app.{name}", accels)
 
         def js(code):
-            return lambda *_: (w := self.get_active_window()) and w.run_js(code)
+            return lambda *_: (w := self.viewer()) and w.run_js(code)
 
-        action("open", lambda *_: (w := self.get_active_window()) and w.choose_file(), ["<Control>o"])
-        action("open-folder", lambda *_: (w := self.get_active_window()) and w.choose_folder(), ["<Control><Shift>o"])
+        action("open", lambda *_: (w := self.viewer()) and w.choose_file(), ["<Control>o"])
+        action("open-folder", lambda *_: (w := self.viewer()) and w.choose_folder(), ["<Control><Shift>o"])
         self.set_accels_for_action("win.sidebar", ["F9"])
         self.set_accels_for_action("win.next-file", ["<Alt>Right", "<Control>Page_Down"])
         self.set_accels_for_action("win.prev-file", ["<Alt>Left", "<Control>Page_Up"])
@@ -817,12 +973,17 @@ class LixViewApp(Adw.Application):
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         action("shortcuts", self._shortcuts, ["<Control>question"])
 
+    def viewer(self):
+        """The active main window (a PiP window counts as its owner)."""
+        w = self.get_active_window()
+        return w.owner if isinstance(w, PipWindow) else w
+
     def do_activate(self):
         self.open_in_new_window(None)
 
     def do_shutdown(self):
         for w in self.get_windows():
-            if isinstance(w, ViewerWindow):
+            if isinstance(w, (ViewerWindow, PipWindow)):
                 w.webview.terminate_web_process()
         Adw.Application.do_shutdown(self)
 
@@ -921,11 +1082,12 @@ class LixViewApp(Adw.Application):
             dialog.add_response("ok", "Close")
             dialog.present(self.get_active_window())
             return
-        section = Adw.ShortcutsSection(title="General")
-        for title, accel in rows:
-            section.add(Adw.ShortcutsItem(title=title, accelerator=accel))
         dialog = Adw.ShortcutsDialog()
-        dialog.add(section)
+        for name, items in (("General", rows), ("Audio and Video", MEDIA_KEYS), ("Images", IMAGE_KEYS)):
+            section = Adw.ShortcutsSection(title=name)
+            for title, accel in items:
+                section.add(Adw.ShortcutsItem(title=title, accelerator=accel))
+            dialog.add(section)
         dialog.present(self.get_active_window())
 
 
