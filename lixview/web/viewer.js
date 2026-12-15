@@ -142,7 +142,9 @@ function openFind() {
 }
 function findNext(back) {
   const text = $("find-input").value;
-  if (text) window.find(text, false, back, true, false, false, false);
+  if (!text) return;
+  if (ctl.findNext) ctl.findNext(text, back);
+  else window.find(text, false, back, true, false, false, false);
 }
 $("find-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") findNext(e.shiftKey);
@@ -412,6 +414,8 @@ const LANGS = {
   vue: "xml", svelte: "xml", m: "objectivec", mm: "objectivec", f90: "fortran", jl: "julia", asm: "x86asm", s: "x86asm",
 };
 const langFor = (ext, name) => LANGS[ext] || LANGS[name.toLowerCase()] || null;
+const AUTO_LANGS = ["bash", "shell", "python", "javascript", "typescript", "json", "xml", "css", "yaml", "ini", "sql",
+  "c", "cpp", "java", "go", "rust", "diff", "markdown", "plaintext"];
 
 async function markdownToHtml(md) {
   await Promise.all([loadScript("marked.js"), loadScript("purify.js"), loadScript("highlight.js")]);
@@ -422,7 +426,8 @@ function polishProse(host) {
   for (const code of host.querySelectorAll("pre code")) {
     const m = code.className.match(/language-([\w+-]+)/);
     if (m && hljs.getLanguage(m[1])) code.innerHTML = hljs.highlight(code.textContent, { language: m[1] }).value;
-    else if (code.textContent.length < 20000) code.innerHTML = hljs.highlightAuto(code.textContent).value;
+    // Guessing tries every language it is given; a short list keeps long READMEs quick.
+    else if (code.textContent.length < 8000) code.innerHTML = hljs.highlightAuto(code.textContent, AUTO_LANGS).value;
   }
   for (const img of host.querySelectorAll("img[src]")) {
     const src = img.getAttribute("src");
@@ -459,7 +464,9 @@ async function renderMarkdown() {
 
 /* ---------------- source code / text / JSON / notebooks ---------------- */
 
-const BIG_TEXT = 4 * 1024 * 1024;
+const BIG_TEXT = 32 * 1024 * 1024;
+const MAX_LINES = 1_000_000; // per section: WebKit can't lay out a page much taller than this
+const LONG_LINE = 10_000; // longer lines (minified files) are cut on screen
 
 // Split highlighted HTML into lines without breaking spans across them.
 function splitHighlighted(html) {
@@ -481,44 +488,319 @@ function splitHighlighted(html) {
   return out;
 }
 
+const cutLine = (s) => (s.length > LONG_LINE ? s.slice(0, LONG_LINE) : s);
+const cutNote = (s) => (s.length > LONG_LINE ? `<span class="cut"> … ${(s.length - LONG_LINE).toLocaleString()} more characters</span>` : "");
+
+// Lines live in chunks of CHUNK lines. Only the chunks on screen exist in the DOM, placed
+// absolutely over one tall spacer, so a million-line file costs a few dozen elements and
+// layout never walks the rest. `lines` is the plain text (for find), `htmlFor(a, b)`
+// returns the markup of lines a..b-1.
+let codeObservers = [];
+function codeView(lines, htmlFor, { wrap = false, notes = [], base = 0 } = {}) {
+  const CHUNK = 100;
+  for (const o of codeObservers) o.disconnect(); // the previous section's
+  const box = el("div", "code" + (wrap ? " wrap" : ""));
+  box.style.setProperty("--gut", `calc(${Math.max(3, String(base + lines.length).length)}ch + 28px)`);
+  const spacer = el("div", "lines");
+  box.append(spacer);
+  setLoading(false);
+  view.replaceChildren(...notes, box);
+  // Measure 100 real lines: WebKit rounds line boxes, so the CSS line-height drifts.
+  const probe = el("pre", "", Array(100).fill("0".repeat(100)).join("\n"));
+  box.append(probe);
+  const rect = probe.getBoundingClientRect();
+  const lh = rect.height / 100 || 21.6;
+  const charW = rect.width / 100 || 8;
+  probe.remove();
+
+  // Chunk heights as a Fenwick tree: wrapped chunks change height once drawn, and every
+  // chunk below has to move.
+  const n = Math.ceil(lines.length / CHUNK);
+  const H = new Float64Array(n);
+  const fen = new Float64Array(n + 1);
+  const add = (i, d) => { for (i++; i <= n; i += i & -i) fen[i] += d; };
+  const prefix = (i) => { let t = 0; for (; i > 0; i -= i & -i) t += fen[i]; return t; }; // top of chunk i
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    H[i] = (Math.min(lines.length, (i + 1) * CHUNK) - i * CHUNK) * lh;
+    add(i, H[i]);
+    total += H[i];
+  }
+  let topBit = 1;
+  while (topBit * 2 <= n) topBit *= 2;
+  function chunkAt(y) { // the chunk covering y, measured from the spacer's top
+    let pos = 0;
+    for (let step = topBit; step; step >>= 1) {
+      if (pos + step <= n && fen[pos + step] <= y) { pos += step; y -= fen[pos]; }
+    }
+    return Math.min(pos, n - 1);
+  }
+  spacer.style.height = `${total}px`;
+
+  // Width for horizontal scrolling: absolute chunks don't stretch the box, so size it from
+  // the longest line drawn so far.
+  let width = 0;
+  const live = new Map(); // chunk index -> element
+  function fill(i) {
+    const a = i * CHUNK, b = Math.min(lines.length, a + CHUNK);
+    const html = htmlFor(a, b);
+    const c = el("div", "chunk");
+    c.style.top = `${prefix(i)}px`;
+    if (wrap) {
+      c.style.counterReset = `ln ${base + a}`;
+      c.innerHTML = html.map((l) => `<span class="ln">${l || " "}</span>`).join("");
+    } else {
+      const nums = [];
+      for (let k = base + a + 1; k <= base + b; k++) nums.push(k);
+      // The parser drops a newline right after <pre>; lead with one so an empty first line survives.
+      c.innerHTML = `<pre class="gut">${nums.join("\n")}</pre><pre class="src">\n${html.join("\n")}</pre>`;
+      let longest = 0;
+      for (let k = a; k < b; k++) longest = Math.max(longest, Math.min(lines[k].length, LONG_LINE + 40));
+      if (longest * charW > width) {
+        width = longest * charW;
+        spacer.style.width = `calc(var(--gut) + ${Math.ceil(width) + 48}px)`;
+      }
+    }
+    spacer.append(c);
+    live.set(i, c);
+    return c;
+  }
+  // Wrapped chunks are measured once drawn; chunks below move, and if the change is above
+  // the screen the scroll position follows so the text you're reading stays put.
+  function settleHeights(drawn) {
+    if (!wrap || !drawn.length) return;
+    const firstOnScreen = chunkAt(view.scrollTop - spacer.offsetTop);
+    let shift = 0, moved = false;
+    for (const [i, c] of drawn) {
+      const h = c.offsetHeight;
+      if (Math.abs(h - H[i]) < 0.5) continue;
+      add(i, h - H[i]);
+      total += h - H[i];
+      if (i < firstOnScreen) shift += h - H[i];
+      H[i] = h;
+      moved = true;
+    }
+    if (!moved) return;
+    spacer.style.height = `${total}px`;
+    for (const [i, c] of live) c.style.top = `${prefix(i)}px`;
+    if (shift) view.scrollTop += shift;
+  }
+
+  // Once per frame while scrolling: drop chunks far from the screen and draw the ones on it.
+  // The chunks around it wait until scrolling pauses, so a fast scrollbar drag only builds
+  // what is under it.
+  let frame = 0, settle = 0;
+  function fillRange(a, b) {
+    const drawn = [];
+    for (let i = Math.max(0, a); i <= Math.min(n - 1, b); i++) if (!live.has(i)) drawn.push([i, fill(i)]);
+    settleHeights(drawn);
+  }
+  function update() {
+    frame = 0;
+    if (!n) return;
+    const top = view.scrollTop - spacer.offsetTop;
+    const first = chunkAt(Math.max(0, top)), last = chunkAt(Math.max(0, top + view.clientHeight));
+    for (const [i, c] of live) {
+      if (i < first - 6 || i > last + 6) { c.remove(); live.delete(i); }
+    }
+    fillRange(first, last);
+    clearTimeout(settle);
+    settle = setTimeout(() => fillRange(first - 2, last + 2), 150);
+  }
+  const onScroll = () => { if (!frame) frame = requestAnimationFrame(update); };
+  view.addEventListener("scroll", onScroll, { passive: true });
+  codeObservers = [{ disconnect: () => { view.removeEventListener("scroll", onScroll); clearTimeout(settle); } }];
+  update();
+
+  // Ctrl+F searches the text, not the DOM, since most lines aren't in the DOM.
+  let hit = null; // {line, col}
+  function topLine() {
+    if (!n) return 0;
+    const y = Math.max(0, view.scrollTop - spacer.offsetTop);
+    const i = chunkAt(y);
+    return Math.min(lines.length - 1, i * CHUNK + Math.floor((y - prefix(i)) / lh));
+  }
+  function search(text, back) {
+    const needle = text.toLowerCase();
+    const n = lines.length;
+    if (!n) return null;
+    let line = hit ? hit.line : topLine();
+    let from = hit ? (back ? hit.col - 1 : hit.col + 1) : (back ? Infinity : 0);
+    for (let k = 0; k <= n; k++) {
+      const s = lines[line].toLowerCase();
+      const col = back ? (from < 0 ? -1 : s.lastIndexOf(needle, from)) : s.indexOf(needle, from);
+      if (col >= 0) return { line, col };
+      line = back ? (line - 1 + n) % n : (line + 1) % n;
+      from = back ? Infinity : 0;
+    }
+    return null;
+  }
+  function reveal({ line, col }, len) {
+    const i = Math.floor(line / CHUNK);
+    if (!live.has(i)) fillRange(i, i);
+    const c = live.get(i);
+    const k = line - i * CHUNK;
+    const target = wrap ? c.children[k] : c.querySelector(".src");
+    view.scrollTop = spacer.offsetTop + prefix(i) + (wrap ? target.offsetTop : k * lh) - view.clientHeight / 3;
+    // Select the match: walk text nodes to the character offset.
+    let skip = col;
+    if (!wrap) {
+      const all = target.textContent;
+      let at = 0;
+      for (let i = 0; i < k; i++) at = all.indexOf("\n", at) + 1;
+      skip += at;
+    }
+    if (col + len > LONG_LINE) return;
+    const walk = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    let node, started = false, left = len;
+    while ((node = walk.nextNode())) {
+      const L = node.length;
+      if (!started) {
+        if (skip >= L) { skip -= L; continue; }
+        range.setStart(node, skip);
+        started = true;
+        if (skip + left <= L) { range.setEnd(node, skip + left); break; }
+        left -= L - skip;
+      } else {
+        if (left <= L) { range.setEnd(node, left); break; }
+        left -= L;
+      }
+    }
+    if (!started) return;
+    // A highlight, not the selection: WebKit drops a selection made while the find box has focus.
+    if (window.Highlight && CSS.highlights) CSS.highlights.set("lix-find", new Highlight(range));
+    else { const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
+  }
+  ctl.findNext = (text, back) => {
+    const found = search(text, back);
+    if (!found) { chip(`No matches for “${text}”`); setTimeout(() => chip(""), 2000); return; }
+    hit = found;
+    reveal(found, text.length);
+  };
+  $("find-input").oninput = () => (hit = null);
+  return box;
+}
+
+// Reindent JSON without parsing it into objects: linear, little memory, and it copes
+// with truncated or slightly broken files and JSON Lines.
+function jsonLines(text) {
+  const out = [];
+  const pads = [""];
+  const pad = (d) => (pads[d] ??= "  ".repeat(d));
+  let line = "", depth = 0, i = 0;
+  const n = text.length;
+  const isDelim = (c) => c === 44 || c === 58 || c === 123 || c === 125 || c === 91 || c === 93 || c === 34 || c <= 32;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 34) { // string
+      let j = i + 1;
+      while (j < n) {
+        const d = text.charCodeAt(j);
+        if (d === 92) j += 2;
+        else if (d === 34 || d === 10) break; // a newline means the string was never closed
+        else j++;
+      }
+      const end = text.charCodeAt(j) === 34 ? j + 1 : j;
+      line += text.slice(i, end);
+      i = end;
+    } else if (c === 123 || c === 91) { // { [
+      let j = i + 1;
+      while (j < n && text.charCodeAt(j) <= 32) j++;
+      if (text.charCodeAt(j) === c + 2) { line += text[i] + text[j]; i = j + 1; continue; } // {} []
+      out.push(line + text[i]);
+      depth++;
+      line = pad(depth);
+      i++;
+    } else if (c === 125 || c === 93) { // } ]
+      if (line.trim()) out.push(line);
+      depth = Math.max(0, depth - 1);
+      line = pad(depth) + text[i];
+      i++;
+    } else if (c === 44) { out.push(line + ","); line = pad(depth); i++; }
+    else if (c === 58) { line += ": "; i++; }
+    else if (c <= 32) {
+      if (c === 10 && depth === 0 && line.trim()) { out.push(line); line = ""; } // JSON Lines
+      i++;
+    } else {
+      let j = i + 1;
+      while (j < n && !isDelim(text.charCodeAt(j))) j++;
+      line += text.slice(i, j);
+      i = j;
+    }
+  }
+  if (line.trim()) out.push(line);
+  return out;
+}
+
+// Files past MAX_LINES are shown one section at a time, with buttons to move between them.
+function longView(lines, htmlFor, opts = {}) {
+  const sections = Math.max(1, Math.ceil(lines.length / MAX_LINES));
+  const show = (k) => {
+    const a = k * MAX_LINES, b = Math.min(lines.length, a + MAX_LINES);
+    const notes = [];
+    const parts = [];
+    if (doc.size > BIG_TEXT) parts.push(`showing the first ${humanSize(BIG_TEXT)} of ${humanSize(doc.size)}`);
+    if (sections > 1) parts.push(`lines ${(a + 1).toLocaleString()}–${b.toLocaleString()} of ${lines.length.toLocaleString()}`);
+    if (parts.length) {
+      const note = el("div", "note", `Large file: ${parts.join(", ")}.`);
+      if (sections > 1) {
+        for (const [label, to] of [["Previous lines", k - 1], ["Next lines", k + 1]]) {
+          if (to < 0 || to >= sections) continue;
+          const b2 = el("button", "link");
+          b2.textContent = label;
+          b2.onclick = () => { show(to); view.scrollTop = 0; };
+          note.append(" ", b2);
+        }
+      }
+      notes.push(note);
+    }
+    codeView(lines.slice(a, b), (x, y) => htmlFor(a + x, a + y), { ...opts, notes, base: a });
+  };
+  show(0);
+}
+
 async function renderCode() {
   const big = doc.size > BIG_TEXT;
-  let text = await fetchText(big ? `../head/${doc.id}?n=${BIG_TEXT}` : DOC_URL);
+  const text = await fetchText(big ? `../head/${doc.id}?n=${BIG_TEXT}` : DOC_URL);
   const lang = langFor(doc.ext, doc.name);
-  const prose = !lang && ["txt", "text", "nfo", "me", ""].includes(doc.ext) && !big;
-  setLoading(false);
+  const prose = !lang && ["txt", "text", "nfo", "me", ""].includes(doc.ext) && text.length < 1_000_000;
   if (prose) {
+    setLoading(false);
     const a = el("article", "prose plain");
     a.textContent = text;
     view.replaceChildren(a);
     return;
   }
-  let html = esc(text);
-  if (lang && text.length < 1_500_000) {
-    await loadScript("highlight.js");
-    if (hljs.getLanguage(lang)) html = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
-  }
-  const lines = splitHighlighted(html);
+  const lines = text.split("\n");
   if (lines.length > 1 && lines.at(-1) === "") lines.pop();
-  const box = el("div", "code" + (doc.ext === "log" ? " wrap" : ""));
-  box.innerHTML = lines.map((l) => `<span class="ln">${l || " "}</span>`).join("");
-  const parts = [box];
-  if (big) parts.unshift(el("div", "note", `Large file: showing the first ${humanSize(BIG_TEXT)} of ${humanSize(doc.size)}.`));
-  view.replaceChildren(...parts);
+  const minified = lines.some((l) => l.length > LONG_LINE);
+  let html = null;
+  // Highlighting needs the whole file at once (comments span lines), so only for normal sizes.
+  if (lang && text.length < 1_500_000 && !minified) {
+    await loadScript("highlight.js");
+    if (hljs.getLanguage(lang)) html = splitHighlighted(hljs.highlight(text, { language: lang, ignoreIllegals: true }).value);
+  }
+  const htmlFor = html ? (a, b) => html.slice(a, b) : (a, b) => lines.slice(a, b).map((l) => esc(cutLine(l)) + cutNote(l));
+  longView(lines, htmlFor, { wrap: doc.ext === "log" });
   chip(`${lines.length.toLocaleString()} lines${lang ? ` · ${lang}` : ""}`);
 }
 
 async function renderJson() {
-  if (doc.ext === "ipynb") return renderNotebook();
-  const text = await fetchText();
-  let pretty = text;
-  try { pretty = JSON.stringify(JSON.parse(text), null, 2); } catch { /* show as-is */ }
+  if (doc.ext === "ipynb" && doc.size < 64 << 20) return renderNotebook();
+  const big = doc.size > BIG_TEXT;
+  setLoading("Formatting…");
+  const text = await fetchText(big ? `../head/${doc.id}?n=${BIG_TEXT}` : DOC_URL);
+  const lines = jsonLines(text);
   await loadScript("highlight.js");
-  const lines = splitHighlighted(pretty.length < 1_500_000 ? hljs.highlight(pretty, { language: "json" }).value : esc(pretty));
-  const box = el("div", "code");
-  box.innerHTML = lines.map((l) => `<span class="ln">${l || " "}</span>`).join("");
-  setLoading(false);
-  view.replaceChildren(box);
+  // JSON tokens never span lines once reindented, so each chunk is highlighted on its own.
+  const htmlFor = (a, b) => {
+    const part = lines.slice(a, b);
+    if (part.some((l) => l.length > LONG_LINE)) return part.map((l) => esc(cutLine(l)) + cutNote(l));
+    return splitHighlighted(hljs.highlight(part.join("\n"), { language: "json", ignoreIllegals: true }).value);
+  };
+  longView(lines, htmlFor);
+  chip(`${lines.length.toLocaleString()} lines · json`);
 }
 
 async function renderNotebook() {
@@ -594,7 +876,8 @@ async function renderDocx() {
 
 /* ---------------- spreadsheets ---------------- */
 
-const MAX_ROWS = 5000, MAX_COLS = 300;
+const MAX_ROWS = 400_000, MAX_COLS = 300; // 400k rows of 27 px is about as tall as WebKit lays out
+let sheetToken = 0;
 
 async function renderSheet() {
   await loadScript("xlsx.js");
@@ -616,11 +899,11 @@ async function renderSheet() {
     const r = XLSX.utils.decode_range(ws["!ref"]);
     const lastR = Math.min(r.e.r, r.s.r + MAX_ROWS - 1);
     const lastC = Math.min(r.e.c, r.s.c + MAX_COLS - 1);
-    const skip = new Set();
     const span = {};
+    const cover = new Map(); // covered cell -> its merge, to restart merges cut by the window
     for (const m of ws["!merges"] || []) {
       span[`${m.s.r},${m.s.c}`] = [m.e.r - m.s.r + 1, m.e.c - m.s.c + 1];
-      for (let y = m.s.r; y <= m.e.r; y++) for (let x = m.s.c; x <= m.e.c; x++) if (y !== m.s.r || x !== m.s.c) skip.add(`${y},${x}`);
+      for (let y = m.s.r; y <= m.e.r; y++) for (let x = m.s.c; x <= m.e.c; x++) if (y !== m.s.r || x !== m.s.c) cover.set(`${y},${x}`, m);
     }
     const cols = ws["!cols"] || [];
     let h = "<table class=grid><thead><tr><th class=rh></th>";
@@ -628,23 +911,68 @@ async function renderSheet() {
       const w = cols[c]?.wpx;
       h += `<th${w ? ` style="min-width:${Math.round(w)}px"` : ""}>${XLSX.utils.encode_col(c)}</th>`;
     }
-    h += "</tr></thead><tbody>";
-    for (let y = r.s.r; y <= lastR; y++) {
-      h += `<tr><th class=rh>${y + 1}</th>`;
+    // Only rows near the screen exist; row groups above and below stand in for the rest.
+    // A sticky row number on every row of a big sheet made each scroll frame crawl.
+    h += "</tr></thead><tbody class=pad><tr><td></td></tr></tbody><tbody class=rows></tbody><tbody class=pad><tr><td></td></tr></tbody></table>";
+    const cellHtml = (y, x, rows, cols2) => {
+      const cell = ws[XLSX.utils.encode_cell({ r: y, c: x })];
+      const attrs = (rows > 1 || cols2 > 1 ? ` rowspan=${rows} colspan=${cols2}` : "") + (cell?.t === "n" ? " class=num" : "");
+      let text = cell ? (cell.w ?? (cell.v instanceof Date ? cell.v.toLocaleDateString() : cell.v ?? "")) : "";
+      if (text === "" && cell?.f) text = `=${cell.f}`; // formula saved without a cached result
+      return `<td${attrs}${cell?.f ? ` title="=${esc(cell.f)}"` : ""}>${esc(text)}</td>`;
+    };
+    const rowHtml = (y, top, bottom) => {
+      let t = `<tr><th class=rh>${y + 1}</th>`;
       for (let x = r.s.c; x <= lastC; x++) {
         const k = `${y},${x}`;
-        if (skip.has(k)) continue;
-        const cell = ws[XLSX.utils.encode_cell({ r: y, c: x })];
         const sp = span[k];
-        const attrs = (sp ? ` rowspan=${sp[0]} colspan=${sp[1]}` : "") + (cell?.t === "n" ? " class=num" : "");
-        let text = cell ? (cell.w ?? (cell.v instanceof Date ? cell.v.toLocaleDateString() : cell.v ?? "")) : "";
-        if (text === "" && cell?.f) text = `=${cell.f}`; // formula saved without a cached result
-        h += `<td${attrs}${cell?.f ? ` title="=${esc(cell.f)}"` : ""}>${esc(text)}</td>`;
+        if (cover.has(k)) {
+          const m = cover.get(k); // a merge that starts above the window restarts on its first row
+          if (y === top && m.s.c === x) t += cellHtml(m.s.r, x, Math.min(m.e.r, bottom) - y + 1, m.e.c - m.s.c + 1);
+          continue;
+        }
+        t += cellHtml(y, x, sp ? Math.min(sp[0], bottom - y + 1) : 1, sp ? sp[1] : 1);
       }
-      h += "</tr>";
-    }
-    wrap.innerHTML = h + "</tbody></table>";
+      return t + "</tr>";
+    };
+    wrap.innerHTML = h;
     wrap.scrollTop = wrap.scrollLeft = 0;
+    const table = wrap.querySelector("table");
+    const [padTop, rowsBody, padBottom] = table.tBodies;
+    const sheet = ++sheetToken;
+    const count = lastR - r.s.r + 1;
+    let from = -1, to = -1, rowH = 27;
+    const draw = (a, b) => {
+      from = a; to = b;
+      let t = "";
+      for (let y = a; y <= b; y++) t += rowHtml(r.s.r + y, r.s.r + a, r.s.r + b);
+      rowsBody.innerHTML = t;
+      padTop.rows[0].style.height = `${a * rowH}px`;
+      padBottom.rows[0].style.height = `${(count - 1 - b) * rowH}px`;
+    };
+    // Column widths come from the first rows drawn, then stay fixed, so redrawing the
+    // window never shifts columns.
+    draw(0, Math.min(count - 1, 199));
+    const widths = [...table.querySelectorAll("thead th")].map((th) => Math.ceil(th.getBoundingClientRect().width));
+    table.insertAdjacentHTML("afterbegin", `<colgroup>${widths.map((w) => `<col style="width:${w}px">`).join("")}</colgroup>`);
+    table.style.width = `${widths.reduce((a, b) => a + b, 0)}px`;
+    table.style.tableLayout = "fixed";
+    rowH = rowsBody.offsetHeight / (to - from + 1) || 27;
+    draw(0, Math.min(count - 1, Math.ceil(wrap.clientHeight / rowH) + 20));
+    let frame = 0;
+    wrap.onscroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (sheet !== sheetToken) return;
+        rowH = rowsBody.offsetHeight / (to - from + 1) || rowH; // follows zoom
+        const head = rowsBody.offsetTop - from * rowH; // where row 0 would sit
+        const first = Math.floor((wrap.scrollTop - head) / rowH);
+        const last = Math.ceil((wrap.scrollTop + wrap.clientHeight - head) / rowH);
+        if (first >= from + 5 && last <= to - 5) return; // still well inside the drawn rows
+        draw(Math.max(0, first - 20), Math.min(count - 1, last + 20));
+      });
+    };
     const clipped = r.e.r > lastR || r.e.c > lastC;
     chip(`${(r.e.r - r.s.r + 1).toLocaleString()} rows × ${r.e.c - r.s.c + 1} columns${clipped ? ` · showing first ${MAX_ROWS.toLocaleString()} rows` : ""}`);
   }

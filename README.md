@@ -46,7 +46,7 @@ Download the `.deb` from [Releases](https://github.com/CinderTL/lixview/releases
 
 ```bash
 sudo apt update && sudo apt upgrade
-sudo apt install ./lixview_1.3.0_all.deb
+sudo apt install ./lixview_1.4.0_all.deb
 ```
 
 Run the upgrade first. `apt install` fetches missing dependencies, but it does

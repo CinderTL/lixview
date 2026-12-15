@@ -19,7 +19,7 @@ Install
 
 3. Install Lix View:
 
-       sudo apt install ./lixview_1.3.0_all.deb
+       sudo apt install ./lixview_1.4.0_all.deb
 
    Keep the "./" in front of the file name. It tells apt to use the local
    file, and apt then downloads any missing dependencies automatically.

@@ -41,7 +41,7 @@ import media  # noqa: E402
 os.environ.setdefault("WEBKIT_GST_DISABLE_GL_SINK", "1")
 
 APP_ID = "io.github.lixview.LixView"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DEVELOPER = "LixTools"
 PATREON_URL = "https://patreon.com/cw/LixTools"
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -168,6 +168,15 @@ def detect_kind(path: Path):
             except UnicodeDecodeError:
                 pass
     return "hex"
+
+
+def web_memory_limit_mb():
+    """A third of RAM, between 1.5 and 6 GB."""
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 20
+    except (ValueError, OSError):
+        total = 8192
+    return int(min(6144, max(1536, total // 3)))
 
 
 def load_settings():
@@ -428,6 +437,8 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.path = None
         self.folder = None
         self.folder_entries = []  # Paths shown in the sidebar, in row order
+        self.folder_rows = []  # (Path, is_dir) for those rows
+        self.rows_stale = False  # rows not built yet: the sidebar was hidden
         self.folder_files = []
         self.pip = None
         self.page_ready = False
@@ -582,14 +593,17 @@ class ViewerWindow(Adw.ApplicationWindow):
         return box
 
     def _on_sidebar_toggled(self, *_):
-        if self.split.get_show_sidebar() and self.folder is None:
+        if not self.split.get_show_sidebar():
+            return
+        if self.folder is None:
             self.set_folder(self.path.parent if self.path else Path.home())
+        elif self.rows_stale:
+            self._fill_rows()
 
     def set_folder(self, folder: Path):
         self.folder = folder
         self.folder_title.set_label(folder.name or str(folder))
         self.folder_title.set_tooltip_text(tilde(folder))
-        self.files_list.remove_all()
         try:
             entries = [e for e in os.scandir(folder) if not e.name.startswith(".")]
         except OSError:
@@ -602,19 +616,30 @@ class ViewerWindow(Adw.ApplicationWindow):
                 pass
         dirs.sort(key=lambda e: natural_key(e.name))
         files.sort(key=lambda e: natural_key(e.name))
-        self.folder_entries = []
-        for e, is_dir in [(d, True) for d in dirs] + [(f, False) for f in files][:5000]:
-            p = Path(e.path)
+        self.folder_files = [Path(f.path) for f in files]
+        self.folder_rows = ([(Path(d.path), True) for d in dirs] + [(p, False) for p in self.folder_files])[:3000]
+        self.folder_entries = [p for p, _ in self.folder_rows]
+        # Building rows is the slow part; skip it until the sidebar is on screen.
+        self.rows_stale = True
+        if self.split.get_show_sidebar():
+            self._fill_rows()
+        else:
+            self.files_list.remove_all()
+
+    def _fill_rows(self):
+        self.rows_stale = False
+        self.files_list.remove_all()
+        for p, is_dir in self.folder_rows:
             row = Gtk.Box(spacing=10)
             row.append(Gtk.Image(gicon=icon_for(p, is_dir)))
-            row.append(Gtk.Label(label=e.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
-            self.files_list.append(Gtk.ListBoxRow(child=row, tooltip_text=e.name))
-            self.folder_entries.append(p)
-        self.folder_files = [Path(f.path) for f in files]
-        self.folder_empty.set_visible(not self.folder_entries)
+            row.append(Gtk.Label(label=p.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE))
+            self.files_list.append(Gtk.ListBoxRow(child=row, tooltip_text=p.name))
+        self.folder_empty.set_visible(not self.folder_rows)
         self._select_current()
 
     def _select_current(self):
+        if self.rows_stale:
+            return
         try:
             row = self.files_list.get_row_at_index(self.folder_entries.index(self.path))
         except ValueError:
@@ -684,8 +709,10 @@ class ViewerWindow(Adw.ApplicationWindow):
         )
         # Opening a video is the user's request to play it.
         policies = WebKit.WebsitePolicies(autoplay=WebKit.AutoplayPolicy.ALLOW)
-        webview = WebKit.WebView(settings=settings, website_policies=policies, vexpand=True, hexpand=True)
+        webview = WebKit.WebView(web_context=self.app.web_context, settings=settings, website_policies=policies,
+                                 vexpand=True, hexpand=True)
         webview.connect("decide-policy", self._on_policy)
+        webview.connect("web-process-terminated", self._on_web_process_terminated)
         webview.connect("load-changed", self._on_load_changed)
         webview.connect("context-menu", self._on_context_menu)
         # The page talks back through window.webkit.messageHandlers.lix (gallery, playlist, PiP).
@@ -743,6 +770,20 @@ class ViewerWindow(Adw.ApplicationWindow):
             if item.get_stock_action() not in keep:
                 menu.remove(item)
         return menu.get_n_items() == 0
+
+    def _on_web_process_terminated(self, webview, reason):
+        if reason == WebKit.WebProcessTerminationReason.TERMINATED_BY_API:
+            return  # window closing
+        heading = "File too large to display" if reason == WebKit.WebProcessTerminationReason.EXCEEDED_MEMORY_LIMIT \
+            else "The viewer stopped"
+        body = ("Lix View stopped rendering this file before it used up your system's memory."
+                if reason == WebKit.WebProcessTerminationReason.EXCEEDED_MEMORY_LIMIT
+                else "The page renderer crashed while showing this file.")
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("ok", "OK")
+        dialog.present(webview.get_root())
+        if webview is self.webview:
+            self.show_home()
 
     def _on_load_changed(self, webview, event):
         if event == WebKit.LoadEvent.FINISHED:
@@ -926,7 +967,13 @@ class LixViewApp(Adw.Application):
         if dev_icons.is_dir():
             Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(str(dev_icons))
         Gtk.Window.set_default_icon_name(APP_ID)
-        ctx = WebKit.WebContext.get_default()
+        # A runaway page (a huge file) gets its web process killed at this size instead of
+        # pushing the whole desktop into swap.
+        pressure = WebKit.MemoryPressureSettings.new()
+        pressure.set_memory_limit(web_memory_limit_mb())
+        pressure.set_kill_threshold(1.0)  # off by default
+        pressure.set_poll_interval(2)  # the default 30 s is long enough to fill RAM
+        ctx = self.web_context = WebKit.WebContext(memory_pressure_settings=pressure)
         ctx.register_uri_scheme("lix", self.server.handle)
         sec = ctx.get_security_manager()
         sec.register_uri_scheme_as_secure("lix")
