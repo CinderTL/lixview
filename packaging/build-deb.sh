@@ -32,7 +32,7 @@ Priority: optional
 Architecture: all
 Installed-Size: $size
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), gir1.2-webkit-6.0
-Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gl, gstreamer1.0-gtk4, gir1.2-gst-plugins-base-1.0
 Suggests: libreoffice-impress-nogui | libreoffice-impress, libreoffice-writer-nogui | libreoffice-writer
 Maintainer: LixTools
 Homepage: https://patreon.com/cw/LixTools

@@ -35,13 +35,36 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango, WebKit  # no
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import media  # noqa: E402
+import player as native  # noqa: E402
 
 # WebKit's GL video sink can't upload 10-bit frames (HEVC Main 10, common in MKVs) on
 # some drivers and stops playback; the software sink handles every format.
 os.environ.setdefault("WEBKIT_GST_DISABLE_GL_SINK", "1")
 
+
+def _graphics_env():
+    """Leaner GPU setup. GTK's GL renderer takes video frames from GStreamer as GL textures
+    directly (its Vulkan renderer copies each one through the CPU). On machines whose only GPU
+    is NVIDIA, loading only NVIDIA's EGL and Vulkan drivers skips Mesa and its LLVM."""
+    os.environ.setdefault("GSK_RENDERER", "gl")
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    nvidia_egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+    try:
+        vendors = {Path(v).read_text().strip() for v in __import__("glob").glob("/sys/class/drm/card[0-9]*/device/vendor")}
+    except OSError:
+        vendors = set()
+    nvidia_vk = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+    if vendors == {"0x10de"} and os.path.exists(nvidia_egl):
+        os.environ.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", nvidia_egl)
+        if os.path.exists(nvidia_vk):  # and only NVIDIA's Vulkan driver: the others pull in LLVM (~40 MB)
+            os.environ.setdefault("VK_DRIVER_FILES", nvidia_vk)
+            os.environ.setdefault("VK_ICD_FILENAMES", nvidia_vk)
+
+
+_graphics_env()
+
 APP_ID = "io.github.lixview.LixView"
-VERSION = "1.4.0"
+VERSION = "1.6.1"
 DEVELOPER = "LixTools"
 PATREON_URL = "https://patreon.com/cw/LixTools"
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -247,6 +270,9 @@ class MediaServer:
                     self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
                     self.send_header("Content-Length", str(end - start + 1))
                     self.send_header("Accept-Ranges", "bytes")
+                    # Only the viewer page may read the stream (Web Audio needs CORS for the volume boost).
+                    if self.headers.get("Origin", "").startswith("lix://"):
+                        self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
                     self.end_headers()
                     if not body:
                         return
@@ -289,6 +315,7 @@ class DocumentServer:
     lix://local/siblings/<id>     the images in the document's folder (gallery)
     lix://local/subs/<id>         subtitle tracks of a video, as JSON
     lix://local/sub/<id>/<key>    one subtitle track as WebVTT
+    lix://local/subfile/<id>      a subtitle file the user picked, as WebVTT
     """
 
     def __init__(self):
@@ -336,6 +363,10 @@ class DocumentServer:
                 self._in_thread(request, lambda: (json.dumps(media.subtitle_list(path)).encode(), "application/json"))
             elif route == "sub":
                 self._in_thread(request, lambda: (media.subtitle_vtt(path, sub).encode(), "text/vtt"))
+            elif route == "subfile":
+                if path.suffix.lower() not in media.EXTERNAL_EXTS:
+                    raise FileNotFoundError(rest)
+                self._in_thread(request, lambda: (media.external_to_vtt(path).encode(), "text/vtt"))
             elif route == "list":
                 self._in_thread(request, lambda: (json.dumps(list_archive(path)).encode(), "application/json"))
             else:
@@ -441,6 +472,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.rows_stale = False  # rows not built yet: the sidebar was hidden
         self.folder_files = []
         self.pip = None
+        self.player = None  # native player, made on the first audio or video file
         self.page_ready = False
         self.set_default_size(1100, 820)
 
@@ -487,13 +519,20 @@ class ViewerWindow(Adw.ApplicationWindow):
                                  GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         self.split.connect("notify::show-sidebar", self._on_sidebar_toggled)
 
-        view = Adw.ToolbarView(content=self.split)
+        self.toolbar = view = Adw.ToolbarView(content=self.split)
         view.add_top_bar(header)
         self.set_content(view)
+        # Fullscreen (F11, or the player's fullscreen button) shows only the document.
+        self.sidebar_before_fullscreen = False
+        self.connect("notify::fullscreened", self._on_fullscreened)
 
         # NVIDIA's EGL driver can segfault while the web process runs its exit handlers;
         # killing the process on close skips them.
         self.connect("close-request", lambda *_: self.webview.terminate_web_process() and False)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", lambda c, kv, code, st: self._player_on_screen() and self.player.key(kv, st))
+        self.add_controller(keys)
 
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self._on_drop)
@@ -592,6 +631,15 @@ class ViewerWindow(Adw.ApplicationWindow):
         box.append(Gtk.ScrolledWindow(child=self.files_list, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
         return box
 
+    def _on_fullscreened(self, *_):
+        full = self.is_fullscreen()
+        self.toolbar.set_reveal_top_bars(not full)
+        if full:
+            self.sidebar_before_fullscreen = self.split.get_show_sidebar()
+            self.split.set_show_sidebar(False)
+        elif self.sidebar_before_fullscreen:
+            self.split.set_show_sidebar(True)
+
     def _on_sidebar_toggled(self, *_):
         if not self.split.get_show_sidebar():
             return
@@ -686,6 +734,8 @@ class ViewerWindow(Adw.ApplicationWindow):
     def show_home(self):
         self.path = None
         self.webview.load_uri("about:blank")  # stops audio and video
+        if self.player:
+            self.player.stop()
         self.title.set_title("Lix View")
         self.title.set_subtitle("")
         self.set_title("Lix View")
@@ -698,7 +748,7 @@ class ViewerWindow(Adw.ApplicationWindow):
         settings = WebKit.Settings(
             enable_developer_extras=bool(os.environ.get("LIXVIEW_DEBUG")),
             enable_back_forward_navigation_gestures=False,
-            enable_webaudio=False,
+            enable_webaudio=True,  # the player boosts volume past 100% through a gain node
             enable_webrtc=False,
             enable_media_stream=False,
             javascript_can_access_clipboard=False,
@@ -735,6 +785,35 @@ class ViewerWindow(Adw.ApplicationWindow):
             self.open_pip(float(msg.get("t") or 0))
         elif cmd == "pip-return" and self.pip:
             self.pip.close()
+        elif cmd == "pick-sub" and self.path:
+            self.choose_subtitle()
+
+    def choose_subtitle(self):
+        dialog = Gtk.FileDialog(title="Load Subtitles", initial_folder=Gio.File.new_for_path(str(self.path.parent)))
+        subs = Gtk.FileFilter(name="Subtitles (SRT, VTT, ASS, SSA)")
+        for ext in media.EXTERNAL_EXTS:
+            subs.add_suffix(ext.lstrip("."))
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(subs)
+        dialog.set_filters(store)
+
+        def done(dialog, result):
+            try:
+                f = dialog.open_finish(result)
+            except GLib.Error:
+                return
+            if f and f.get_path():
+                self.load_subtitle(Path(f.get_path()))
+
+        dialog.open(self, None, done)
+
+    def load_subtitle(self, sub: Path):
+        if self._player_on_screen():
+            self.player.load_subtitle(sub)
+            return
+        sub_id = self.app.server.add(sub)
+        info = {"key": f"f{sub_id}", "label": sub.name, "lang": "", "url": f"../subfile/{sub_id}"}
+        self.run_js(f"window.lix && lix.addSubFile && lix.addSubFile({json.dumps(info)})")
 
     def open_pip(self, t):
         if self.pip:
@@ -742,9 +821,9 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.pip = PipWindow(self, self.path, t)
         self.pip.present()
 
-    def pip_closed(self, t):
+    def pip_closed(self, t, play=True):
         self.pip = None
-        self.run_js(f"window.lix && lix.pipClosed && lix.pipClosed({t:.3f})")
+        self.run_js(f"window.lix && lix.pipClosed && lix.pipClosed({t:.3f}, {'true' if play else 'false'})")
 
     # Keep the page inside lix:// and blob:; hand real links to the desktop.
     def _on_policy(self, webview, decision, decision_type):
@@ -791,6 +870,10 @@ class ViewerWindow(Adw.ApplicationWindow):
 
     def _on_drop(self, target, value, x, y):
         files = value.get_files()
+        if len(files) == 1 and self.path and Path(files[0].get_path() or "").suffix.lower() in media.EXTERNAL_EXTS \
+                and self.path.suffix.lower().lstrip(".") in VIDEO:
+            self.load_subtitle(Path(files[0].get_path()))  # a subtitle dropped on a video
+            return True
         if files:
             self.open_path(Path(files[0].get_path()))
             for f in files[1:]:
@@ -825,16 +908,53 @@ class ViewerWindow(Adw.ApplicationWindow):
         self.path = path
         self._show_title(path)
         self.page_ready = False
-        self.webview.load_uri(self.view_uri(path))
-        self.stack.set_visible_child_name("view")
+        if not (detect_kind(path) == "media" and self._play_native(path)):
+            if self.player:
+                self.player.stop()
+            self.webview.load_uri(self.view_uri(path))
+            self.stack.set_visible_child_name("view")
+            self.webview.grab_focus()
         self.home_btn.set_visible(True)
-        self.webview.grab_focus()
         if self.folder != path.parent:
             self.set_folder(path.parent)
         else:
             self._select_current()
         self.app.add_recent(path)
         Gtk.RecentManager.get_default().add_item(path.as_uri())
+
+    def _play_native(self, path, web_fallback=False):
+        """Play in the native player; False when it isn't available here."""
+        if web_fallback or os.environ.get("LIXVIEW_WEB_PLAYER") or self.app.native_failed:
+            return False
+        if self.player is None:
+            gst = native.ensure_gst(CACHE_DIR)
+            if gst is None:
+                self.app.native_failed = True
+                return False
+            self.player = native.Player(self, gst)
+            self.stack.add_named(self.player, "player")
+        if self.pip:
+            self.pip.close()
+        self.player.play_file(path, path.suffix.lower().lstrip(".") in AUDIO)
+        self.stack.set_visible_child_name("player")
+        self.player.grab_focus()
+        # The web view isn't needed while a film plays: free its process (~130 MB).
+        self.webview.load_uri("about:blank")
+        GLib.timeout_add(300, lambda: self._player_on_screen() and self.webview.terminate_web_process() and False)
+        return True
+
+    def _player_on_screen(self):
+        return self.player is not None and self.stack.get_visible_child_name() == "player"
+
+    def player_failed(self, path, message):
+        """The native player couldn't play this file: try the web player instead."""
+        print(f"Native player failed on {path.name}: {message}; using the web player", file=sys.stderr)
+        if path == self.path:
+            self.webview.load_uri(self.view_uri(path))
+            self.stack.set_visible_child_name("view")
+
+    def keep_above(self, title):
+        keep_above(title)
 
     def view_uri(self, path, extra=None):
         kind = detect_kind(path)
@@ -910,42 +1030,106 @@ def keep_above(title):
 
 
 class PipWindow(Adw.Window):
-    """A small window that keeps playing the video while you do something else."""
+    """A small borderless window that keeps playing the video while you do something else.
+
+    Like a browser's picture-in-picture: no title bar, drag it anywhere, resize it from the
+    edges. The page asks for a move or resize on mouse-down; the compositor does the rest.
+    Wayland has no way to lock a window's aspect ratio while the compositor resizes it, so
+    once the drag settles the window snaps to the video's shape.
+    """
 
     TITLE = "Picture in Picture — Lix View"
+    EDGES = {"n": Gdk.SurfaceEdge.NORTH, "s": Gdk.SurfaceEdge.SOUTH, "e": Gdk.SurfaceEdge.EAST,
+             "w": Gdk.SurfaceEdge.WEST, "ne": Gdk.SurfaceEdge.NORTH_EAST, "nw": Gdk.SurfaceEdge.NORTH_WEST,
+             "se": Gdk.SurfaceEdge.SOUTH_EAST, "sw": Gdk.SurfaceEdge.SOUTH_WEST}
 
     def __init__(self, owner, path, t):
-        super().__init__(application=owner.app, title=self.TITLE, default_width=520, default_height=330)
-        self.owner, self.t = owner, t
+        super().__init__(application=owner.app, title=self.TITLE, default_width=480, default_height=270,
+                         decorated=False)
+        self.owner, self.t, self.play_after = owner, t, True
+        self.sized = False
+        self.aspect = 16 / 9  # the video's width / height
+        self.resizing = None  # (edge, width, height) when a resize drag started
+        self.snap_timer = 0
+        self.press = None  # (device, button, x, y, time) of the last mouse-down
         self.webview = owner._make_webview(self._on_message)
         black = Gdk.RGBA()
         black.parse("#000000")
         self.webview.set_background_color(black)
-        back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back to the main window")
-        back.connect("clicked", lambda *_: self.close())
-        header = Adw.HeaderBar(show_title=False)
-        header.pack_start(back)
-        view = Adw.ToolbarView(content=self.webview, top_bar_style=Adw.ToolbarStyle.FLAT)
-        view.add_top_bar(header)
-        self.set_content(view)
+        self.set_content(self.webview)
+        # Watch presses before WebKit takes them, so a move can start from the same press.
+        click = Gtk.GestureClick(button=0, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_press)
+        self.add_controller(click)
         self.webview.load_uri(owner.view_uri(path, {"pip": 1, "t": f"{t:.3f}"}))
         self.connect("close-request", self._on_close)
         GLib.timeout_add(400, lambda: keep_above(self.TITLE) and False)
 
+    def _on_press(self, gesture, n, x, y):
+        self.press = (gesture.get_current_event_device(), gesture.get_current_button(), x, y,
+                      gesture.get_current_event_time())
+
     def _on_message(self, msg):
-        if msg.get("cmd") == "pip-time":
+        cmd = msg.get("cmd")
+        if cmd == "pip-time":
             self.t = float(msg.get("t") or 0)
-        elif msg.get("cmd") == "pip-return":
+        elif cmd == "pip-return":
             self.close()
+        elif cmd == "pip-close":  # stop: the main window stays paused
+            self.play_after = False
+            self.close()
+        elif cmd in ("pip-drag", "pip-resize") and self.press and self.get_surface():
+            device, button, x, y, when = self.press
+            if cmd == "pip-drag":
+                self.get_surface().begin_move(device, button, x, y, when)
+            elif msg.get("edge") in self.EDGES:
+                self.resizing = (msg["edge"], self.get_width(), self.get_height())
+                self.get_surface().begin_resize(self.EDGES[msg["edge"]], device, button, x, y, when)
+        elif cmd == "pip-resized" and self.resizing:
+            # The page sees every size step; snap once they stop for a moment (the drag ended).
+            if self.snap_timer:
+                GLib.source_remove(self.snap_timer)
+            self.snap_timer = GLib.timeout_add(220, self._snap_to_video)
+        elif cmd == "pip-size" and not self.sized:
+            # Match the video's shape at 480 px wide (or 300 px tall for portrait video).
+            w, h = float(msg.get("w") or 16), float(msg.get("h") or 9)
+            self.sized = True
+            self.aspect = w / h
+            if w >= h:
+                self.set_default_size(480, max(120, round(480 * h / w)))
+            else:
+                self.set_default_size(max(120, round(300 * w / h)), 300)
+
+    def _snap_to_video(self):
+        self.snap_timer = 0
+        if not self.resizing:
+            return False
+        edge, w0, h0 = self.resizing
+        self.resizing = None
+        w, h = self.get_width(), self.get_height()
+        # The side you dragged sets the size; a corner follows whichever side moved more.
+        by_height = edge in ("n", "s") or (len(edge) == 2 and abs(h - h0) / max(1, h0) > abs(w - w0) / max(1, w0))
+        if by_height:
+            h = max(90, h)
+            w = round(h * self.aspect)
+        else:
+            w = max(160, w)
+            h = round(w / self.aspect)
+        if (w, h) != (self.get_width(), self.get_height()):
+            self.set_default_size(w, h)
+        return False
 
     def _on_close(self, *_):
-        self.owner.pip_closed(self.t)
+        if self.snap_timer:
+            GLib.source_remove(self.snap_timer)
+        self.owner.pip_closed(self.t, self.play_after)
         self.webview.terminate_web_process()
         return False
 
 
 MEDIA_KEYS = [("Play / pause", "space"), ("Back / forward 5 s", "Left Right"), ("Back / forward 30 s", "<Shift>Left <Shift>Right"),
-              ("Back / forward 10 s", "j l"), ("Volume", "Up Down"), ("Mute", "m"), ("Subtitles", "c"),
+              ("Back / forward 10 s", "j l"), ("Volume (up to 200%)", "Up Down"), ("Mute", "m"), ("Subtitles", "c"),
+              ("Subtitles earlier / later by 0.1 s", "z x"), ("Subtitles earlier / later by 1 s", "<Shift>z <Shift>x"),
               ("Picture in picture", "p"), ("Fullscreen", "f"), ("Slower / faster", "bracketleft bracketright"),
               ("Jump to 10%…90%", "1 9"), ("Previous / next file", "Page_Up Page_Down"),
               ("Frame step (paused)", "comma period")]
@@ -959,6 +1143,20 @@ class LixViewApp(Adw.Application):
         self.server = DocumentServer()
         self.media = MediaServer()
         self.settings = load_settings()
+        self.native_failed = False  # the native player can't run here (missing GStreamer GTK sink)
+        self.save_timer = 0
+
+    def save(self):
+        save_settings(self.settings)
+
+    def save_later(self):
+        """Batch rapid changes (volume drags) into one write."""
+        def flush():
+            self.save_timer = 0
+            self.save()
+            return False
+        if not self.save_timer:
+            self.save_timer = GLib.timeout_add(800, flush)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -1018,6 +1216,10 @@ class LixViewApp(Adw.Application):
                              " .patreon-pill:hover { background: #ff5a63; }")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        player_css = Gtk.CssProvider()
+        player_css.load_from_string(native.CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), player_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         action("shortcuts", self._shortcuts, ["<Control>question"])
 
     def viewer(self):
@@ -1029,6 +1231,11 @@ class LixViewApp(Adw.Application):
         self.open_in_new_window(None)
 
     def do_shutdown(self):
+        for w in self.get_windows():
+            if isinstance(w, ViewerWindow) and w.player:
+                w.player.stop()  # saves the resume position
+        if self.save_timer:
+            self.save()
         for w in self.get_windows():
             if isinstance(w, (ViewerWindow, PipWindow)):
                 w.webview.terminate_web_process()
@@ -1114,6 +1321,18 @@ class LixViewApp(Adw.Application):
         pill.add_css_class("pill")
         pill.add_css_class("patreon-pill")
         box.insert_child_after(pill, badge)
+
+        # The dialog keeps its stock height, so the pill would push the page into a scrollbar.
+        # Grow it by however much the content overflows once laid out.
+        def fit():
+            scroller = box.get_ancestor(Gtk.ScrolledWindow)
+            if scroller:
+                adj = scroller.get_vadjustment()
+                extra = adj.get_upper() - adj.get_page_size()
+                if extra > 0:
+                    dialog.set_content_height(dialog.get_content_height() + int(extra) + 1)
+            return False
+        GLib.timeout_add(50, fit)
 
     def _shortcuts(self, *_):
         rows = [("Open file", "<Control>o"), ("Open folder", "<Control><Shift>o"), ("Browse folder sidebar", "F9"),

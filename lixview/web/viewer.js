@@ -1255,6 +1255,8 @@ const ICON = {
   pip: '<rect x="1.5" y="2.5" width="13" height="11" rx="1.6"/><rect class="fill" x="8" y="8" width="5" height="4" rx=".8"/>',
   full: '<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>',
   back: '<path d="M6.5 3.5 2 8l4.5 4.5M2.5 8h11.5"/>',
+  close: '<path d="m4 4 8 8M12 4l-8 8"/>',
+  restore: '<rect x="1.5" y="2.5" width="13" height="11" rx="1.6"/><path d="M5 10.5 9.5 6M5.5 6h4v4"/>',
 };
 const icon = (name) => `<svg viewBox="0 0 16 16">${ICON[name]}</svg>`;
 const fmtTime = (t) => {
@@ -1282,11 +1284,23 @@ async function renderMedia() {
   m.preload = "auto";
   m.autoplay = true;
   // GStreamer can't read lix:// URLs; the app streams media over loopback HTTP instead.
+  // CORS mode lets Web Audio read it, which the volume boost past 100% needs.
+  if (q.get("media")) m.crossOrigin = "anonymous";
   m.src = q.get("media") || DOC_URL;
 
   const p = el("div", `player${audio ? " audio" : ""}${pip ? " pip" : ""}`);
   const btn = (name, title, cls = "") => `<button class="icon ${cls}" data-act="${name}" title="${title}">${icon(name)}</button>`;
-  p.innerHTML = `
+  // Picture-in-picture is just play, a progress bar, back and close, like a browser's.
+  p.innerHTML = pip ? `
+    <div class="subs" aria-live="off"></div>
+    <div class="osd" hidden></div>
+    <div class="pip-top"><button class="icon" data-act="back" title="Back to the main window">${icon("restore")}</button><span class="grow"></span>${btn("close", "Close")}</div>
+    <div class="pip-center">${btn("play", "Play (Space)", "big")}</div>
+    <div class="bar">
+      <div class="seek"><div class="buffered"></div><input type="range" min="0" max="1000" value="0" step="1" aria-label="Seek"><div class="hover-time" hidden></div></div>
+      <span class="time" hidden></span><input class="volume" type="range" min="0" max="2" step="0.02" value="1" hidden>
+    </div>
+    <div class="menu" hidden></div><div class="pip-note" hidden></div>` : `
     ${audio ? `<div class="art"><div class="disc">♪</div><div class="track-name">${esc(doc.name.replace(/\.[^.]+$/, ""))}</div><div class="track-meta">${esc(doc.ext.toUpperCase())} · ${humanSize(doc.size)}</div></div>` : ""}
     <div class="subs" aria-live="off"></div>
     <div class="osd" hidden></div>
@@ -1294,17 +1308,17 @@ async function renderMedia() {
     <div class="bar">
       <div class="seek"><div class="buffered"></div><input type="range" min="0" max="1000" value="0" step="1" aria-label="Seek"><div class="hover-time" hidden></div></div>
       <div class="row">
-        ${pip ? "" : btn("prev", "Previous file in folder (PgUp)")}
+        ${btn("prev", "Previous file in folder (PgUp)")}
         ${btn("play", "Play (Space)", "big")}
-        ${pip ? "" : btn("next", "Next file in folder (PgDn)")}
-        ${btn("vol", "Mute (M)")}<input class="volume" type="range" min="0" max="1" step="0.02" value="1" aria-label="Volume">
+        ${btn("next", "Next file in folder (PgDn)")}
+        ${btn("vol", "Mute (M)")}<input class="volume" type="range" min="0" max="2" step="0.02" value="1" aria-label="Volume" title="Volume (up to 200%)">
         <span class="time">0:00 / --:--</span>
         <span class="grow"></span>
-        ${pip ? "" : `<button class="label speed" data-act="speed" title="Playback speed ([ and ])">1×</button>`}
-        ${audio || pip ? "" : btn("cc", "Subtitles (C)")}
-        ${pip ? "" : btn("audio", "Audio track (A)", "")}
-        ${pip ? "" : btn("loop", "Repeat (L)")}
-        ${audio ? "" : pip ? btn("back", "Back to the main window") : btn("pip", "Picture in picture (P)")}
+        <button class="label speed" data-act="speed" title="Playback speed ([ and ])">1×</button>
+        ${audio ? "" : btn("cc", "Subtitles (C)")}
+        ${btn("audio", "Audio track (A)", "")}
+        ${btn("loop", "Repeat (L)")}
+        ${audio ? "" : btn("pip", "Picture in picture (P)")}
         ${btn("full", "Fullscreen (F)")}
       </div>
     </div>
@@ -1348,11 +1362,39 @@ async function renderMedia() {
     }
     if (pip) post({ cmd: "pip-time", t: m.currentTime });
   }
+  // Volume runs 0–200%. The element handles it until you first go past 100%; then a Web Audio
+  // gain node takes over the whole range, since WebKit stops applying the element's own
+  // volume (and mute) once its sound is routed through Web Audio.
+  let level = 1, boost = null;
+  function setLevel(v) {
+    level = Math.min(2, Math.max(0, Math.round(v * 100) / 100));
+    if (level > 1 && !boost) {
+      try {
+        const ctx = new AudioContext();
+        const gain = ctx.createGain();
+        ctx.createMediaElementSource(m).connect(gain).connect(ctx.destination);
+        boost = { ctx, gain };
+      } catch (err) {
+        console.error(err);
+        level = 1;
+      }
+    }
+    if (boost) {
+      m.volume = 1;
+      boost.gain.gain.value = m.muted ? 0 : level;
+      if (boost.ctx.state === "suspended") boost.ctx.resume();
+    } else {
+      m.volume = Math.min(1, level);
+    }
+    syncVol();
+  }
   function syncVol() {
-    act("vol").innerHTML = icon(m.muted || m.volume === 0 ? "mute" : "vol");
-    vol.value = m.muted ? 0 : m.volume;
-    vol.style.setProperty("--level", `${(m.muted ? 0 : m.volume) * 100}%`);
-    store("lixvol", String(m.volume));
+    const v = m.muted ? 0 : level;
+    act("vol").innerHTML = icon(v === 0 ? "mute" : "vol");
+    vol.value = v;
+    vol.style.setProperty("--level", `${v * 50}%`);
+    vol.classList.toggle("boost", v > 1);
+    store("lixvol", String(level));
   }
   function wake() {
     p.classList.remove("idle");
@@ -1367,13 +1409,14 @@ async function renderMedia() {
   const stepSpeed = (d) => setSpeed(SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, SPEEDS.indexOf(m.playbackRate) + d))] || 1);
   const skip = (s) => { m.currentTime = Math.min(m.duration || 0, Math.max(0, m.currentTime + s)); flash(`${s > 0 ? "+" : "−"}${Math.abs(s)} s`); };
   const toggle = () => (m.paused ? m.play() : m.pause());
-  const setVolume = (v) => { m.muted = false; m.volume = Math.min(1, Math.max(0, v)); flash(`Volume ${Math.round(m.volume * 100)}%`); };
+  const setVolume = (v) => { m.muted = false; setLevel(v); flash(`Volume ${Math.round(level * 100)}%`); };
 
-  m.volume = Math.min(1, Math.max(0, parseFloat(store("lixvol") ?? "1") || 1));
+  const savedVol = parseFloat(store("lixvol") ?? "1");
+  setLevel(Number.isFinite(savedVol) ? savedVol : 1);
   for (const ev of ["play", "pause"]) m.addEventListener(ev, syncPlay);
   m.addEventListener("timeupdate", syncTime);
   m.addEventListener("progress", syncTime);
-  m.addEventListener("volumechange", syncVol);
+  m.addEventListener("volumechange", () => { if (boost) boost.gain.gain.value = m.muted ? 0 : level; syncVol(); });
   m.addEventListener("loadedmetadata", () => {
     const start = pip ? parseFloat(q.get("t")) : parseFloat(store(posKey) ?? "");
     if (start > 0 && start < m.duration - 5) {
@@ -1385,6 +1428,7 @@ async function renderMedia() {
     syncTime();
     if (m.audioTracks?.length > 1) act("audio").hidden = false;
     if (!audio && !m.videoWidth) p.classList.add("audio");
+    if (pip && m.videoWidth) post({ cmd: "pip-size", w: m.videoWidth, h: m.videoHeight });
   });
   m.addEventListener("ended", () => {
     store(posKey, null);
@@ -1407,16 +1451,17 @@ async function renderMedia() {
     tip.hidden = false;
   });
   seek.addEventListener("mouseleave", () => ($p(".hover-time").hidden = true));
-  vol.addEventListener("input", () => { m.muted = false; m.volume = parseFloat(vol.value); });
+  vol.addEventListener("input", () => { m.muted = false; setLevel(parseFloat(vol.value)); if (level > 1) flash(`Volume ${Math.round(level * 100)}%`); });
 
   // ---- menus: subtitles, audio tracks, speed ----
   let subs = null, subLoading = null;
   function openMenu(title, items, anchor) {
     menu.innerHTML = `<header>${esc(title)}</header>`;
     for (const it of items) {
+      if (it.header) { menu.append(Object.assign(el("header"), { textContent: it.header })); continue; }
       const b = el("button", it.on ? "on" : "");
       b.textContent = it.label;
-      b.onclick = () => { closeMenu(); it.pick(); };
+      b.onclick = () => { if (!it.keep) closeMenu(); it.pick(); }; // `keep` items, like timing steps, leave it open
       menu.append(b);
     }
     const r = anchor.getBoundingClientRect(), pr = p.getBoundingClientRect();
@@ -1431,17 +1476,43 @@ async function renderMedia() {
   }
   // Cues are drawn in our own layer so they can sit above the control bar.
   const subLayer = $p(".subs");
-  function drawCues() {
+  // `byTime` matches cues to the clock: right after a timing change WebKit's activeCues are stale.
+  function drawCues(byTime = false) {
     subLayer.replaceChildren();
+    const now = m.currentTime;
     for (const t of m.textTracks) {
-      if (t.mode !== "hidden" || !t.activeCues) continue;
-      for (const cue of t.activeCues) {
+      if (t.mode !== "hidden" || !t.cues) continue;
+      for (const cue of byTime === true ? t.cues : t.activeCues || []) {
+        if (byTime === true && (cue.startTime > now || cue.endTime <= now)) continue;
         const line = el("div", "cue");
         line.append(cue.getCueAsHTML());
         subLayer.append(line);
       }
     }
   }
+
+  // Subtitle timing: every cue moves by `subDelay` seconds (positive = later). Remembered per file.
+  const delayKey = `lixsubdelay:${doc.name}:${doc.size}`;
+  let subDelay = parseFloat(store(delayKey) ?? "0") || 0;
+  function shiftCues(t) {
+    for (const c of t.cues || []) {
+      c.lixStart ??= c.startTime;
+      c.lixEnd ??= c.endTime;
+      const start = Math.max(0, c.lixStart + subDelay), end = Math.max(0, c.lixEnd + subDelay);
+      // Move the edge in the direction of travel first so start never passes end.
+      if (start > c.startTime) { c.endTime = end; c.startTime = start; } else { c.startTime = start; c.endTime = end; }
+    }
+  }
+  const showingTrack = () => [...p.querySelectorAll("track")].find((t) => t.track.mode === "hidden");
+  function setDelay(d) {
+    if (!showingTrack()) { flash("Turn subtitles on first (C)"); return; }
+    subDelay = Math.round(d * 10) / 10;
+    store(delayKey, subDelay ? String(subDelay) : null);
+    for (const tr of p.querySelectorAll("track")) shiftCues(tr.track);
+    drawCues(true);
+    flash(subDelay ? `Subtitles ${subDelay > 0 ? "later" : "earlier"} by ${Math.abs(subDelay).toFixed(1)} s` : "Subtitle timing reset");
+  }
+  const delayLabel = () => (subDelay ? `${subDelay > 0 ? "+" : "−"}${Math.abs(subDelay).toFixed(1)} s` : "in sync");
   function showSub(s) {
     for (const t of m.textTracks) { t.mode = "disabled"; t.oncuechange = null; }
     subLayer.replaceChildren();
@@ -1449,11 +1520,11 @@ async function renderMedia() {
     if (!s) { flash("Subtitles off"); return; }
     let tr = p.querySelector(`track[data-key="${s.key}"]`);
     if (!tr) {
-      tr = Object.assign(document.createElement("track"), { kind: "subtitles", label: s.label, srclang: s.lang || "", src: `../sub/${doc.id}/${s.key}` });
+      tr = Object.assign(document.createElement("track"), { kind: "subtitles", label: s.label, srclang: s.lang || "", src: s.url || `../sub/${doc.id}/${s.key}` });
       tr.dataset.key = s.key;
       subLoading = s.key;
       chip(`Loading subtitles: ${s.label}…`);
-      tr.addEventListener("load", () => { if (subLoading === s.key) chip(""); });
+      tr.addEventListener("load", () => { shiftCues(tr.track); drawCues(true); if (subLoading === s.key) chip(""); });
       tr.addEventListener("error", () => chip("Couldn't load these subtitles"));
       m.append(tr);
     }
@@ -1464,16 +1535,29 @@ async function renderMedia() {
   }
   async function subMenu() {
     const list = await loadSubs();
-    const showing = [...p.querySelectorAll("track")].find((t) => t.track.mode === "hidden")?.dataset.key;
-    if (!list.length) { flash("No subtitles found"); return; }
+    const showing = showingTrack()?.dataset.key;
+    const step = (d) => ({ keep: true, pick: () => { setDelay(subDelay + d); subMenu(); } });
     openMenu("Subtitles", [
       { label: "Off", on: !showing, pick: () => { showSub(null); act("cc").classList.remove("on"); } },
       ...list.map((s) => ({ label: s.label, on: showing === s.key, pick: () => showSub(s) })),
+      { label: "Load subtitle file…", pick: () => post({ cmd: "pick-sub" }) },
+      ...(showing ? [
+        { header: `Timing · ${delayLabel()}` },
+        { label: "Show earlier  (Z)", ...step(-0.1) },
+        { label: "Show later  (X)", ...step(0.1) },
+        ...(subDelay ? [{ label: "Reset timing", keep: true, pick: () => { setDelay(0); subMenu(); } }] : []),
+      ] : []),
     ], act("cc"));
   }
+  // A file picked in the dialog or dropped on the window.
+  window.lix.addSubFile = async (s) => {
+    const list = await loadSubs();
+    if (!list.some((x) => x.key === s.key)) list.push(s);
+    showSub(s);
+  };
   async function cycleSubs() {
     const list = await loadSubs();
-    if (!list.length) { flash("No subtitles found"); return; }
+    if (!list.length) { flash("No subtitles found · open the CC menu to load a file"); return; }
     const showing = [...p.querySelectorAll("track")].findIndex((t) => t.track.mode === "hidden");
     const keys = [...p.querySelectorAll("track")].map((t) => t.dataset.key);
     const cur = showing < 0 ? -1 : list.findIndex((s) => s.key === keys[showing]);
@@ -1508,17 +1592,34 @@ async function renderMedia() {
     vol: () => (m.muted = !m.muted), speed: speedMenu, cc: subMenu, audio: audioMenu,
     loop: () => { m.loop = !m.loop; act("loop").classList.toggle("on", m.loop); flash(m.loop ? "Repeat on" : "Repeat off"); },
     pip: enterPip, back: () => post({ cmd: "pip-return" }), return: () => post({ cmd: "pip-return" }),
-    full: () => toggleFullscreen(p),
+    close: () => post({ cmd: "pip-close" }), full: () => toggleFullscreen(p),
   };
   p.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act]");
     if (b) { e.stopPropagation(); actions[b.dataset.act]?.(); return; }
     if (!menu.contains(e.target)) closeMenu();
-    if (e.target === m || e.target.classList.contains("art") || e.target === p) toggle();
+    if (!pip && (e.target === m || e.target.classList.contains("art") || e.target === p)) toggle();
   });
-  m.addEventListener("dblclick", () => toggleFullscreen(p));
+  if (pip) {
+    // The window has no frame: dragging the video moves it, dragging an edge resizes it.
+    const edgeAt = (e) => {
+      const B = 10;
+      return (e.clientY < B ? "n" : e.clientY > innerHeight - B ? "s" : "") + (e.clientX < B ? "w" : e.clientX > innerWidth - B ? "e" : "");
+    };
+    const CURSOR = { n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", ne: "nesw-resize", sw: "nesw-resize", nw: "nwse-resize", se: "nwse-resize" };
+    p.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.target.closest("button, input")) return;
+      const edge = edgeAt(e);
+      post(edge ? { cmd: "pip-resize", edge } : { cmd: "pip-drag" });
+    });
+    p.addEventListener("mousemove", (e) => { p.style.cursor = CURSOR[edgeAt(e)] || ""; }, { passive: true });
+    p.addEventListener("mouseleave", () => { clearTimeout(idleT); p.classList.add("idle"); });
+    addEventListener("resize", () => post({ cmd: "pip-resized" })); // the app snaps the window to the video's shape
+  } else {
+    m.addEventListener("dblclick", () => toggleFullscreen(p));
+  }
   p.addEventListener("mousemove", wake, { passive: true });
-  p.addEventListener("wheel", (e) => { if (!e.ctrlKey && !menu.contains(e.target)) { e.preventDefault(); setVolume(m.volume + (e.deltaY < 0 ? 0.05 : -0.05)); } }, { passive: false });
+  p.addEventListener("wheel", (e) => { if (!e.ctrlKey && !menu.contains(e.target)) { e.preventDefault(); setVolume(level + (e.deltaY < 0 ? 0.05 : -0.05)); } }, { passive: false });
 
   ctl = {
     noFind: true,
@@ -1527,10 +1628,11 @@ async function renderMedia() {
       const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       const map = {
         " ": toggle, k: toggle, ArrowRight: () => skip(e.shiftKey ? 30 : 5), ArrowLeft: () => skip(e.shiftKey ? -30 : -5),
-        l: () => skip(10), j: () => skip(-10), ArrowUp: () => setVolume(m.volume + 0.05), ArrowDown: () => setVolume(m.volume - 0.05),
+        l: () => skip(10), j: () => skip(-10), ArrowUp: () => setVolume(level + 0.05), ArrowDown: () => setVolume(level - 0.05),
         m: () => (m.muted = !m.muted), f: actions.full, c: audio ? null : cycleSubs, p: audio || pip ? null : enterPip,
         "[": () => stepSpeed(-1), "]": () => stepSpeed(1), "\\": () => setSpeed(1), 0: () => (m.currentTime = 0),
         PageDown: actions.next, PageUp: actions.prev, ",": () => m.paused && (m.currentTime -= 1 / 24), ".": () => m.paused && (m.currentTime += 1 / 24),
+        z: audio ? null : () => setDelay(subDelay - (e.shiftKey ? 1 : 0.1)), x: audio ? null : () => setDelay(subDelay + (e.shiftKey ? 1 : 0.1)),
         Escape: closeMenu,
       };
       if (/^[1-9]$/.test(k) && m.duration) map[k] = () => (m.currentTime = (m.duration * Number(k)) / 10);
@@ -1541,11 +1643,11 @@ async function renderMedia() {
       return true;
     },
   };
-  window.lix.pipClosed = (t) => {
+  window.lix.pipClosed = (t, play = true) => {
     p.classList.remove("in-pip");
     $p(".pip-note").hidden = true;
     if (t > 0) m.currentTime = t;
-    m.play();
+    if (play) m.play();
   };
   syncPlay();
   syncVol();

@@ -19,7 +19,7 @@ Install
 
 3. Install Lix View:
 
-       sudo apt install ./lixview_1.4.0_all.deb
+       sudo apt install ./lixview_1.6.1_all.deb
 
    Keep the "./" in front of the file name. It tells apt to use the local
    file, and apt then downloads any missing dependencies automatically.
@@ -55,6 +55,9 @@ Media playback (installed by default as recommends):
   gstreamer1.0-plugins-bad    min 1.22   recommended 1.28.2-1ubuntu1.3
   gstreamer1.0-libav          min 1.22   recommended 1.28.2-1
   gstreamer1.0-gl             min 1.22   recommended 1.28.2-1ubuntu0.5
+  gstreamer1.0-gtk4           min 0.11   recommended 0.14.4-1ubuntu1
+                                         (native player with GPU decoding)
+  gir1.2-gst-plugins-base-1.0 min 1.22   recommended 1.28.2-1ubuntu0.5
 
 Optional (exact Office layouts):
   libreoffice-impress-nogui   min 7.x    recommended 26.2.7.3-0ubuntu0.26.04.1

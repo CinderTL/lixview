@@ -27,10 +27,14 @@ WebKit libraries already on your system.
 | Audio & video | MP4, MKV (incl. HEVC 10-bit), WebM, MOV, AVI, MP3, FLAC, OGG, WAV, M4A and more |
 | Other | Fonts, ZIP/TAR listings, hex view for anything else |
 
-The media player has its own controls: subtitles (embedded MKV tracks and
-.srt/.vtt/.ass files next to the video), audio track choice, speed 0.25×–3×,
-repeat, picture-in-picture (kept on top on KDE Plasma), fullscreen, resume where
-you left off, and auto-play of the next file in the folder. Images open as a
+Audio and video play in a native player that decodes on the GPU when it can
+(NVIDIA NVDEC and other GStreamer hardware decoders), so a film takes a fraction
+of the CPU a browser-based player would. It has its own controls: subtitles (embedded MKV tracks,
+.srt/.vtt/.ass files next to the video, or any subtitle file you load or drop on
+the window), subtitle timing you can nudge with Z and X, volume up to 200%, audio
+track choice, speed 0.25×–3×, repeat, a borderless picture-in-picture window you
+can drag and resize (kept on top on KDE Plasma), fullscreen, resume where you
+left off, and auto-play of the next file in the folder. Images open as a
 gallery of their folder with a slideshow (Space) and fullscreen (F).
 
 The home screen lists recently opened files and folders. Open a folder (or press
@@ -46,7 +50,7 @@ Download the `.deb` from [Releases](https://github.com/CinderTL/lixview/releases
 
 ```bash
 sudo apt update && sudo apt upgrade
-sudo apt install ./lixview_1.4.0_all.deb
+sudo apt install ./lixview_1.6.1_all.deb
 ```
 
 Run the upgrade first. `apt install` fetches missing dependencies, but it does
@@ -73,12 +77,15 @@ listed.
 | `gstreamer1.0-plugins-bad` | HEVC, AV1, more containers | 1.22 | 1.28.2-1ubuntu1.3 | |
 | `gstreamer1.0-libav` | H.264, AAC, AC-3/E-AC-3 and other codecs | 1.22 | 1.28.2-1 | |
 | `gstreamer1.0-gl` | video output | 1.22 | 1.28.2-1ubuntu0.5 | |
+| `gstreamer1.0-gtk4` | native video player (GPU decoding) | 0.11 | 0.14.4-1ubuntu1 | |
+| `gir1.2-gst-plugins-base-1.0` | GStreamer from Python | 1.22 | 1.28.2-1ubuntu0.5 | |
 | `libreoffice-impress-nogui` (optional) | exact PowerPoint, .doc, .odt, .rtf | 7.x | 26.2.7.3-0ubuntu0.26.04.1 | |
 | `libreoffice-writer-nogui` (optional) | same | 7.x | 26.2.7.3-0ubuntu0.26.04.1 | |
 
 The first five are required and installed with the `.deb`. The GStreamer
 packages are recommended (apt installs them by default unless you turned
-recommends off). LibreOffice is optional:
+recommends off). Without `gstreamer1.0-gtk4`, videos play in the older
+built-in web player, which decodes on the CPU and uses more memory. LibreOffice is optional:
 
 ```bash
 sudo apt install libreoffice-impress-nogui libreoffice-writer-nogui
